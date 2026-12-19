@@ -1,0 +1,1606 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Shared Primitives ----------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'musmandev34@gmail.com';
+    }
+
+    function hasProfile() {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/profiles/$(request.auth.uid));
+    }
+
+    function profileRole() {
+      return get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.role;
+    }
+
+    // super_admin / legacy admin marker / bootstrap owner
+    function isSuperAdmin() {
+      return isBootstrapAdmin() || (
+        isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      ) || (
+        hasProfile() && profileRole() in ['super_admin', 'admin']
+      );
+    }
+
+    function isHrOrOwner() {
+      return isSuperAdmin() || (hasProfile() && profileRole() == 'hr');
+    }
+
+    function isAccountantOrOwner() {
+      return isSuperAdmin() || (hasProfile() && profileRole() == 'accountant');
+    }
+
+    function isStaff() {
+      return isSuperAdmin() || (hasProfile() && profileRole() in ['hr', 'accountant']);
+    }
+
+    function hasEmployeeSelfProfile() {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/employee_self_profiles/$(request.auth.uid));
+    }
+
+    function myEmployeeId() {
+      return get(/databases/$(database)/documents/employee_self_profiles/$(request.auth.uid)).data.employeeId;
+    }
+
+    function isPeriodLocked(period) {
+      return period is string &&
+        period.size() == 7 &&
+        exists(/databases/$(database)/documents/payroll_locks/$(period));
+    }
+
+    function payslipAccessEnabled() {
+      return exists(/databases/$(database)/documents/portal_flags/global) &&
+        get(/databases/$(database)/documents/portal_flags/global).data.employeePayslipAccessEnabled == true;
+    }
+
+    function leaveRequestEnabled() {
+      return exists(/databases/$(database)/documents/portal_flags/global) &&
+        get(/databases/$(database)/documents/portal_flags/global).data.employeeLeaveRequestEnabled == true;
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalBoundedString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isSafeOptionalUrl(data, field, maxLen) {
+      return !(field in data) || (
+        data[field] is string &&
+        data[field].size() <= maxLen &&
+        (data[field] == '' || data[field].matches('^https?://.*'))
+      );
+    }
+
+    function isNonNegNumber(val, maxVal) {
+      return (val is int || val is float) && val >= 0 && val <= maxVal;
+    }
+
+    function isPosNumber(val, maxVal) {
+      return (val is int || val is float) && val > 0 && val <= maxVal;
+    }
+
+    function isAnyNumber(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    // ---------- Validation Blueprints ----------
+    function isValidAdminMarker(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.email, 3, 160) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.email, 3, 160) &&
+        isBoundedString(data.displayName, 1, 120) &&
+        data.role in ['super_admin', 'admin', 'hr', 'accountant'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPortalFlags(data) {
+      return data.keys().hasAll([
+          'employeePayslipAccessEnabled', 'employeeLeaveRequestEnabled', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'employeePayslipAccessEnabled', 'employeeLeaveRequestEnabled', 'breakPolicyMode',
+          'updatedAt', 'updatedBy'
+        ]) &&
+        data.employeePayslipAccessEnabled is bool &&
+        data.employeeLeaveRequestEnabled is bool &&
+        (!('breakPolicyMode' in data) || data.breakPolicyMode in ['none', 'fixed_deduction', 'punch_tracked']) &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidEmployeeInvite(data) {
+      return data.keys().hasAll([
+          'employeeId', 'code', 'email', 'fullName', 'role',
+          'currentShiftLabel', 'standardStartTime', 'dailyShiftHours',
+          'status', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'code', 'email', 'fullName', 'role', 'photoUrl',
+          'currentShiftLabel', 'standardStartTime', 'dailyShiftHours',
+          'status', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.code, 2, 24) &&
+        isBoundedString(data.email, 3, 160) &&
+        isBoundedString(data.fullName, 2, 120) &&
+        isBoundedString(data.role, 1, 80) &&
+        isSafeOptionalUrl(data, 'photoUrl', 400) &&
+        isBoundedString(data.currentShiftLabel, 1, 40) &&
+        isBoundedString(data.standardStartTime, 5, 5) &&
+        isPosNumber(data.dailyShiftHours, 24) &&
+        data.status in ['active', 'left'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidEmployeeSelfProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'inviteKey', 'employeeId', 'code', 'email', 'fullName',
+          'role', 'currentShiftLabel', 'standardStartTime', 'dailyShiftHours',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'inviteKey', 'employeeId', 'code', 'email', 'fullName',
+          'role', 'photoUrl', 'currentShiftLabel', 'standardStartTime',
+          'dailyShiftHours', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.inviteKey, 16, 128) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.code, 2, 24) &&
+        isBoundedString(data.email, 3, 160) &&
+        isBoundedString(data.fullName, 2, 120) &&
+        isBoundedString(data.role, 1, 80) &&
+        isSafeOptionalUrl(data, 'photoUrl', 400) &&
+        isBoundedString(data.currentShiftLabel, 1, 40) &&
+        isBoundedString(data.standardStartTime, 5, 5) &&
+        isPosNumber(data.dailyShiftHours, 24) &&
+        data.status in ['active', 'left'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll([
+          'companyName', 'timezone', 'currency', 'overtimeFormula',
+          'overtimeMultiplier', 'defaultMonthlyHours', 'defaultDailyShiftHours',
+          'graceMinutes', 'standardStartTime', 'workingDaysPerMonth', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'companyName', 'companyAddress', 'timezone', 'currency', 'overtimeFormula',
+          'overtimeMultiplier', 'defaultMonthlyHours', 'defaultDailyShiftHours',
+          'graceMinutes', 'overtimeGraceMinutes', 'earlyLeaveGraceMinutes',
+          'lateThresholdCount', 'latePenaltyMode', 'latePenaltyValue',
+          'halfDayDeductionMode', 'halfDayDeductionValue', 'missingCheckoutHours',
+          'breakPolicyMode', 'defaultBreakMinutes', 'fixedBreakThresholdMinutes',
+          'employeePayslipAccessEnabled', 'employeeLeaveRequestEnabled',
+          'standardStartTime', 'workingDaysPerMonth', 'updatedAt', 'updatedBy'
+        ]) &&
+        isBoundedString(data.companyName, 1, 120) &&
+        isOptionalBoundedString(data, 'companyAddress', 240) &&
+        isBoundedString(data.timezone, 3, 60) &&
+        data.currency == 'PKR' &&
+        data.overtimeFormula in ['calendar_day_div_shift_hours', 'monthly_rate_div_hours', 'daily_rate_div_hours'] &&
+        isPosNumber(data.overtimeMultiplier, 5) &&
+        isPosNumber(data.defaultMonthlyHours, 744) &&
+        isPosNumber(data.defaultDailyShiftHours, 24) &&
+        isNonNegNumber(data.graceMinutes, 180) &&
+        (!('overtimeGraceMinutes' in data) || isNonNegNumber(data.overtimeGraceMinutes, 180)) &&
+        (!('earlyLeaveGraceMinutes' in data) || isNonNegNumber(data.earlyLeaveGraceMinutes, 180)) &&
+        (!('lateThresholdCount' in data) || isNonNegNumber(data.lateThresholdCount, 31)) &&
+        (!('latePenaltyMode' in data) || data.latePenaltyMode in ['flag_only', 'half_day', 'fixed_amount', 'daily_fraction']) &&
+        (!('latePenaltyValue' in data) || isNonNegNumber(data.latePenaltyValue, 1000000)) &&
+        (!('halfDayDeductionMode' in data) || data.halfDayDeductionMode in ['half_of_daily', 'fixed_amount', 'percent']) &&
+        (!('halfDayDeductionValue' in data) || isNonNegNumber(data.halfDayDeductionValue, 1000000)) &&
+        (!('missingCheckoutHours' in data) || isPosNumber(data.missingCheckoutHours, 48)) &&
+        (!('breakPolicyMode' in data) || data.breakPolicyMode in ['none', 'fixed_deduction', 'punch_tracked']) &&
+        (!('defaultBreakMinutes' in data) || isNonNegNumber(data.defaultBreakMinutes, 240)) &&
+        (!('fixedBreakThresholdMinutes' in data) || isNonNegNumber(data.fixedBreakThresholdMinutes, 960)) &&
+        (!('employeePayslipAccessEnabled' in data) || data.employeePayslipAccessEnabled is bool) &&
+        (!('employeeLeaveRequestEnabled' in data) || data.employeeLeaveRequestEnabled is bool) &&
+        isBoundedString(data.standardStartTime, 5, 5) &&
+        data.standardStartTime.matches('^[0-2][0-9]:[0-5][0-9]$') &&
+        isPosNumber(data.workingDaysPerMonth, 31) &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidEmployee(data) {
+      return data.keys().hasAll([
+          'code', 'fullName', 'role', 'baseMonthlySalary', 'dailyShiftHours',
+          'monthlyShiftHours', 'standardStartTime', 'status', 'joinDate',
+          'currentShiftLabel', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'code', 'fullName', 'role', 'department', 'phone', 'email', 'photoUrl',
+          'bankName', 'bankAccountTitle', 'bankAccountNumber',
+          'baseMonthlySalary', 'dailyShiftHours', 'monthlyShiftHours',
+          'standardStartTime', 'status', 'employmentStatus', 'joinDate', 'leftDate',
+          'exitDate', 'exitReason', 'currentShiftLabel', 'notes', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.code, 2, 24) &&
+        data.code.matches('^[A-Z0-9\\-]+$') &&
+        isBoundedString(data.fullName, 2, 120) &&
+        isBoundedString(data.role, 1, 80) &&
+        isOptionalBoundedString(data, 'department', 80) &&
+        isOptionalBoundedString(data, 'phone', 32) &&
+        isOptionalBoundedString(data, 'email', 160) &&
+        isSafeOptionalUrl(data, 'photoUrl', 400) &&
+        isOptionalBoundedString(data, 'bankName', 80) &&
+        isOptionalBoundedString(data, 'bankAccountTitle', 120) &&
+        isOptionalBoundedString(data, 'bankAccountNumber', 64) &&
+        isNonNegNumber(data.baseMonthlySalary, 100000000) &&
+        isPosNumber(data.dailyShiftHours, 24) &&
+        isPosNumber(data.monthlyShiftHours, 744) &&
+        isBoundedString(data.standardStartTime, 5, 5) &&
+        data.standardStartTime.matches('^[0-2][0-9]:[0-5][0-9]$') &&
+        data.status in ['active', 'left'] &&
+        (!('employmentStatus' in data) || data.employmentStatus in ['active', 'notice_period', 'resigned', 'terminated']) &&
+        isBoundedString(data.joinDate, 10, 10) &&
+        data.joinDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        isOptionalBoundedString(data, 'leftDate', 10) &&
+        isOptionalBoundedString(data, 'exitDate', 10) &&
+        isOptionalBoundedString(data, 'exitReason', 400) &&
+        isBoundedString(data.currentShiftLabel, 1, 40) &&
+        isOptionalBoundedString(data, 'notes', 500) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidSalaryHistory(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeCode', 'employeeName', 'monthlySalary',
+          'standardShiftHours', 'effectiveFrom', 'changedBy', 'changedByEmail',
+          'reason', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeCode', 'employeeName', 'monthlySalary',
+          'standardShiftHours', 'effectiveFrom', 'effectiveTo', 'changedBy',
+          'changedByEmail', 'reason', 'createdAt'
+        ]) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isNonNegNumber(data.monthlySalary, 100000000) &&
+        isPosNumber(data.standardShiftHours, 24) &&
+        isBoundedString(data.effectiveFrom, 10, 10) &&
+        isOptionalBoundedString(data, 'effectiveTo', 10) &&
+        isBoundedString(data.changedBy, 1, 128) &&
+        isBoundedString(data.changedByEmail, 3, 160) &&
+        isBoundedString(data.reason, 2, 300) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidEmployeeDocument(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeCode', 'employeeName', 'docType', 'title',
+          'fileName', 'mimeType', 'sizeBytes', 'storagePath',
+          'uploadedBy', 'uploadedByEmail', 'uploadedAt', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeCode', 'employeeName', 'docType', 'title',
+          'fileName', 'mimeType', 'sizeBytes', 'storagePath', 'downloadUrl',
+          'notes', 'uploadedBy', 'uploadedByEmail', 'uploadedAt', 'createdAt'
+        ]) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        data.docType in ['cnic', 'offer_letter', 'contract', 'other'] &&
+        isBoundedString(data.title, 2, 120) &&
+        isBoundedString(data.fileName, 1, 160) &&
+        data.mimeType in ['application/pdf', 'image/jpeg', 'image/png'] &&
+        isPosNumber(data.sizeBytes, 20971520) &&
+        isBoundedString(data.storagePath, 1, 300) &&
+        data.storagePath.matches('^employee-documents/.*') &&
+        !data.storagePath.matches('.*\\.\\..*') &&
+        isSafeOptionalUrl(data, 'downloadUrl', 500) &&
+        isOptionalBoundedString(data, 'notes', 400) &&
+        isBoundedString(data.uploadedBy, 1, 128) &&
+        isBoundedString(data.uploadedByEmail, 3, 160) &&
+        isBoundedString(data.uploadedAt, 10, 40) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidShiftAssignment(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeCode', 'employeeName', 'shiftLabel',
+          'startDate', 'expectedStart', 'expectedEnd', 'shiftHours', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeCode', 'employeeName', 'shiftLabel',
+          'startDate', 'endDate', 'expectedStart', 'expectedEnd', 'shiftHours', 'notes',
+          'createdAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isBoundedString(data.shiftLabel, 1, 40) &&
+        isBoundedString(data.startDate, 10, 10) &&
+        isOptionalBoundedString(data, 'endDate', 10) &&
+        isBoundedString(data.expectedStart, 5, 5) &&
+        isBoundedString(data.expectedEnd, 5, 5) &&
+        isPosNumber(data.shiftHours, 24) &&
+        isOptionalBoundedString(data, 'notes', 300) &&
+        data.createdAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidAttendanceLog(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeCode', 'employeeName', 'workDate',
+          'checkInIso', 'checkOutIso', 'workedMinutes', 'expectedShiftMinutes',
+          'overtimeMinutes', 'lateMinutes', 'status', 'shiftLabel', 'source',
+          'isHoliday', 'createdAt', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeCode', 'employeeName', 'workDate',
+          'checkInIso', 'checkOutIso', 'workedMinutes', 'expectedShiftMinutes',
+          'overtimeMinutes', 'approvedOvertimeMinutes', 'overtimeStatus',
+          'overtimeApprovedBy', 'overtimeApprovedAt',
+          'lateMinutes', 'earlyLeaveMinutes', 'attendanceFlag', 'policyOverrideReason',
+          'punchStatus', 'resolvedBy', 'resolvedAt', 'resolutionNote', 'missingCheckoutWaived',
+          'status', 'shiftLabel', 'source',
+          'notes', 'isHoliday', 'holidayTitle', 'createdAt', 'updatedAt', 'updatedBy'
+        ]) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isBoundedString(data.workDate, 10, 10) &&
+        isBoundedString(data.checkInIso, 0, 40) &&
+        isBoundedString(data.checkOutIso, 0, 40) &&
+        isNonNegNumber(data.workedMinutes, 1440) &&
+        isNonNegNumber(data.expectedShiftMinutes, 1440) &&
+        isNonNegNumber(data.overtimeMinutes, 1440) &&
+        (!('approvedOvertimeMinutes' in data) || isNonNegNumber(data.approvedOvertimeMinutes, 1440)) &&
+        (!('overtimeStatus' in data) || data.overtimeStatus in ['none', 'pending', 'approved', 'rejected']) &&
+        isOptionalBoundedString(data, 'overtimeApprovedBy', 128) &&
+        isOptionalBoundedString(data, 'overtimeApprovedAt', 40) &&
+        isNonNegNumber(data.lateMinutes, 1440) &&
+        (!('earlyLeaveMinutes' in data) || isNonNegNumber(data.earlyLeaveMinutes, 1440)) &&
+        (!('attendanceFlag' in data) || data.attendanceFlag in ['', 'late', 'early_leave', 'late_and_early', 'missing_checkout', 'resolved_manual', 'policy_waived']) &&
+        isOptionalBoundedString(data, 'policyOverrideReason', 300) &&
+        (!('punchStatus' in data) || data.punchStatus in ['open', 'complete', 'missing_checkout', 'resolved_manual']) &&
+        isOptionalBoundedString(data, 'resolvedBy', 128) &&
+        isOptionalBoundedString(data, 'resolvedAt', 40) &&
+        isOptionalBoundedString(data, 'resolutionNote', 300) &&
+        (!('missingCheckoutWaived' in data) || data.missingCheckoutWaived is bool) &&
+        data.status in ['present', 'late', 'absent', 'holiday', 'off_day', 'half_day', 'in_progress'] &&
+        isBoundedString(data.shiftLabel, 1, 40) &&
+        data.source in ['portal', 'kiosk', 'manual', 'csv'] &&
+        isOptionalBoundedString(data, 'notes', 400) &&
+        data.isHoliday is bool &&
+        isOptionalBoundedString(data, 'holidayTitle', 120) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidAttendanceBreak(data) {
+      return data.keys().hasAll([
+          'attendanceLogId', 'employeeId', 'employeeCode', 'workDate',
+          'breakStartAt', 'breakEndAt', 'breakType', 'isPaid', 'durationMinutes',
+          'createdAt', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'attendanceLogId', 'employeeId', 'employeeCode', 'workDate',
+          'breakStartAt', 'breakEndAt', 'breakType', 'isPaid', 'durationMinutes',
+          'createdAt', 'updatedAt', 'updatedBy'
+        ]) &&
+        isBoundedString(data.attendanceLogId, 1, 128) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.workDate, 10, 10) &&
+        isBoundedString(data.breakStartAt, 10, 40) &&
+        isBoundedString(data.breakEndAt, 0, 40) &&
+        data.breakType in ['lunch', 'tea', 'prayer', 'other'] &&
+        data.isPaid is bool &&
+        isNonNegNumber(data.durationMinutes, 720) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidCorrectionRequest(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeCode', 'employeeName', 'requestDate',
+          'requestedCheckIn', 'requestedCheckOut', 'reason', 'status',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeCode', 'employeeName', 'attendanceLogId',
+          'requestDate', 'requestedCheckIn', 'requestedCheckOut', 'reason',
+          'status', 'reviewedBy', 'reviewedAt', 'reviewNote',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isOptionalBoundedString(data, 'attendanceLogId', 128) &&
+        isBoundedString(data.requestDate, 10, 10) &&
+        isBoundedString(data.requestedCheckIn, 0, 10) &&
+        isBoundedString(data.requestedCheckOut, 0, 10) &&
+        isBoundedString(data.reason, 3, 400) &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        isOptionalBoundedString(data, 'reviewedBy', 128) &&
+        isOptionalBoundedString(data, 'reviewedAt', 40) &&
+        isOptionalBoundedString(data, 'reviewNote', 300) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidHoliday(data) {
+      return data.keys().hasAll([
+          'title', 'date', 'type', 'isPaid', 'scope', 'employeeIds',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'title', 'date', 'type', 'isPaid', 'scope', 'employeeIds', 'notes',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.title, 2, 120) &&
+        isBoundedString(data.date, 10, 10) &&
+        data.type in ['paid_holiday', 'company_off', 'unpaid_off', 'custom_trigger'] &&
+        data.isPaid is bool &&
+        data.scope in ['all', 'specific'] &&
+        data.employeeIds is list &&
+        data.employeeIds.size() <= 50 &&
+        (data.employeeIds.size() == 0 || data.employeeIds[0] is string) &&
+        isOptionalBoundedString(data, 'notes', 400) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidLeaveType(data) {
+      return data.keys().hasAll([
+          'code', 'name', 'isPaid', 'annualQuota', 'accrualMode', 'isActive',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'code', 'name', 'isPaid', 'annualQuota', 'accrualMode', 'isActive',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.code, 2, 24) &&
+        data.code.matches('^[A-Z0-9_\\-]+$') &&
+        isBoundedString(data.name, 2, 80) &&
+        data.isPaid is bool &&
+        isNonNegNumber(data.annualQuota, 366) &&
+        data.accrualMode in ['annual_upfront', 'monthly', 'none'] &&
+        data.isActive is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidLeaveBalance(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeCode', 'employeeName', 'year',
+          'leaveTypeId', 'leaveTypeCode', 'allocated', 'used', 'pending',
+          'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeCode', 'employeeName', 'year',
+          'leaveTypeId', 'leaveTypeCode', 'allocated', 'used', 'pending',
+          'updatedAt', 'updatedBy'
+        ]) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        (data.year is int) && data.year >= 2020 && data.year <= 2100 &&
+        isBoundedString(data.leaveTypeId, 1, 128) &&
+        isBoundedString(data.leaveTypeCode, 2, 24) &&
+        isNonNegNumber(data.allocated, 366) &&
+        isNonNegNumber(data.used, 366) &&
+        isNonNegNumber(data.pending, 366) &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidLeaveRequest(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeCode', 'employeeName', 'leaveTypeId', 'leaveTypeCode',
+          'isPaid', 'startDate', 'endDate', 'totalDays', 'isHalfDay', 'reason',
+          'status', 'unpaidOverflowDays', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeCode', 'employeeName', 'leaveTypeId', 'leaveTypeCode',
+          'isPaid', 'startDate', 'endDate', 'totalDays', 'isHalfDay', 'halfDaySlot',
+          'reason', 'status', 'unpaidOverflowDays', 'approvedBy', 'approvedAt',
+          'rejectionReason', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isBoundedString(data.leaveTypeId, 1, 128) &&
+        isBoundedString(data.leaveTypeCode, 2, 24) &&
+        data.isPaid is bool &&
+        isBoundedString(data.startDate, 10, 10) &&
+        isBoundedString(data.endDate, 10, 10) &&
+        isPosNumber(data.totalDays, 366) &&
+        data.isHalfDay is bool &&
+        (!('halfDaySlot' in data) || data.halfDaySlot in ['', 'first_half', 'second_half']) &&
+        isBoundedString(data.reason, 2, 400) &&
+        data.status in ['pending', 'approved', 'rejected', 'cancelled'] &&
+        isNonNegNumber(data.unpaidOverflowDays, 366) &&
+        isOptionalBoundedString(data, 'approvedBy', 128) &&
+        isOptionalBoundedString(data, 'approvedAt', 40) &&
+        isOptionalBoundedString(data, 'rejectionReason', 300) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidLoan(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeCode', 'employeeName', 'principalAmount',
+          'monthlyInstallment', 'disbursedAt', 'status',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeCode', 'employeeName', 'principalAmount',
+          'monthlyInstallment', 'disbursedAt', 'status', 'approvedBy', 'approvedAt',
+          'notes', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isPosNumber(data.principalAmount, 100000000) &&
+        isPosNumber(data.monthlyInstallment, 100000000) &&
+        isBoundedString(data.disbursedAt, 10, 10) &&
+        data.status in ['draft', 'pending_approval', 'active', 'paused', 'settled'] &&
+        isOptionalBoundedString(data, 'approvedBy', 128) &&
+        isOptionalBoundedString(data, 'approvedAt', 40) &&
+        isOptionalBoundedString(data, 'notes', 400) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidLoanRepayment(data) {
+      return data.keys().hasAll([
+          'loanId', 'employeeId', 'employeeCode', 'employeeName',
+          'amount', 'source', 'idempotencyKey', 'recordedAt', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'loanId', 'employeeId', 'employeeCode', 'employeeName', 'payrollRunId',
+          'amount', 'source', 'idempotencyKey', 'recordedAt', 'notes', 'createdAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.loanId, 1, 128) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isOptionalBoundedString(data, 'payrollRunId', 64) &&
+        isPosNumber(data.amount, 100000000) &&
+        data.source in ['payroll_deduction', 'manual_payment', 'adjustment'] &&
+        isBoundedString(data.idempotencyKey, 4, 128) &&
+        isBoundedString(data.recordedAt, 10, 40) &&
+        isOptionalBoundedString(data, 'notes', 300) &&
+        data.createdAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidAdjustment(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeCode', 'employeeName', 'period', 'category',
+          'subType', 'amount', 'reason', 'status', 'appliedRunId',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeCode', 'employeeName', 'period', 'category',
+          'subType', 'amount', 'reason', 'status', 'appliedRunId',
+          'isArrear', 'sourcePeriod', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isBoundedString(data.period, 7, 7) &&
+        data.category in ['allowance', 'bonus', 'loan_advance', 'deduction', 'loan_repayment'] &&
+        isBoundedString(data.subType, 1, 60) &&
+        isPosNumber(data.amount, 100000000) &&
+        isBoundedString(data.reason, 0, 300) &&
+        data.status in ['pending', 'applied', 'cancelled'] &&
+        isBoundedString(data.appliedRunId, 0, 64) &&
+        (!('isArrear' in data) || data.isArrear is bool) &&
+        isOptionalBoundedString(data, 'sourcePeriod', 7) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidPayrollRun(data) {
+      return data.keys().hasAll([
+          'period', 'status', 'overtimeFormula', 'overtimeMultiplier',
+          'totalEmployees', 'totalGross', 'totalOvertimePay', 'totalAllowances',
+          'totalDeductions', 'totalNetPayable', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'period', 'status', 'overtimeFormula', 'overtimeMultiplier',
+          'totalEmployees', 'totalGross', 'totalOvertimePay', 'totalAllowances',
+          'totalDeductions', 'totalNetPayable', 'publishedToEmployees',
+          'missingCheckoutWaivedBy', 'missingCheckoutWaivedReason',
+          'notes', 'finalizedAt', 'finalizedBy', 'lockedAt', 'lockedBy',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.period, 7, 7) &&
+        data.status in ['draft', 'approved', 'finalized', 'paid', 'paid_locked'] &&
+        data.overtimeFormula in ['calendar_day_div_shift_hours', 'monthly_rate_div_hours', 'daily_rate_div_hours'] &&
+        isPosNumber(data.overtimeMultiplier, 5) &&
+        isNonNegNumber(data.totalEmployees, 500) &&
+        isNonNegNumber(data.totalGross, 1000000000) &&
+        isNonNegNumber(data.totalOvertimePay, 1000000000) &&
+        isNonNegNumber(data.totalAllowances, 1000000000) &&
+        isNonNegNumber(data.totalDeductions, 1000000000) &&
+        isNonNegNumber(data.totalNetPayable, 1000000000) &&
+        (!('publishedToEmployees' in data) || data.publishedToEmployees is bool) &&
+        isOptionalBoundedString(data, 'missingCheckoutWaivedBy', 128) &&
+        isOptionalBoundedString(data, 'missingCheckoutWaivedReason', 300) &&
+        isOptionalBoundedString(data, 'notes', 500) &&
+        isOptionalBoundedString(data, 'finalizedAt', 40) &&
+        isOptionalBoundedString(data, 'finalizedBy', 128) &&
+        isOptionalBoundedString(data, 'lockedAt', 40) &&
+        isOptionalBoundedString(data, 'lockedBy', 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidPayrollItem(data) {
+      return data.keys().hasAll([
+          'runId', 'period', 'employeeId', 'employeeCode', 'employeeName', 'employeeRole',
+          'baseSalary', 'proratedBase', 'standardMonthlyHours', 'dailyShiftHours',
+          'hourlyRate', 'overtimeFormula', 'overtimeMultiplier', 'workedHours',
+          'overtimeHours', 'overtimePay', 'allowancesTotal', 'bonusesTotal',
+          'deductionsTotal', 'unpaidOffDays', 'unpaidDeduction', 'paidHolidayDays',
+          'lateCount', 'lateMinutesTotal', 'adjustmentBreakdown', 'netPayable',
+          'payoutStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'runId', 'period', 'employeeId', 'employeeCode', 'employeeName', 'employeeRole',
+          'bankSummary', 'baseSalary', 'proratedBase', 'isProrated', 'eligibleCalendarDays',
+          'standardMonthlyHours', 'dailyShiftHours', 'calendarDaysInMonth', 'hourlyRate',
+          'overtimeFormula', 'overtimeMultiplier', 'workedHours', 'overtimeHours',
+          'pendingOvertimeHours', 'overtimePay', 'allowancesTotal', 'bonusesTotal',
+          'deductionsTotal', 'unpaidOffDays', 'unpaidDeduction',
+          'halfDayCount', 'halfDayDeduction', 'leaveUnpaidDays', 'leaveDeduction',
+          'loanDeductionsTotal', 'loanRepaymentBreakdown',
+          'statutoryDeductionsTotal', 'statutoryBreakdown',
+          'latePolicySuggestedCount', 'latePolicySuggestedDeduction',
+          'paidHolidayDays', 'lateCount', 'lateMinutesTotal', 'lateNotes', 'holidayNotes', 'shiftNotes',
+          'adjustmentBreakdown', 'netPayable', 'paidAmount', 'dueAmount',
+          'payoutStatus', 'publishedToEmployee', 'paidAt', 'ledgerEntryId', 'createdAt', 'updatedAt'
+        ]) &&
+        isBoundedString(data.runId, 1, 64) &&
+        isBoundedString(data.period, 7, 7) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isBoundedString(data.employeeRole, 1, 80) &&
+        isOptionalBoundedString(data, 'bankSummary', 160) &&
+        isNonNegNumber(data.baseSalary, 100000000) &&
+        isNonNegNumber(data.proratedBase, 100000000) &&
+        (!('isProrated' in data) || data.isProrated is bool) &&
+        (!('eligibleCalendarDays' in data) || isNonNegNumber(data.eligibleCalendarDays, 31)) &&
+        isPosNumber(data.standardMonthlyHours, 744) &&
+        isPosNumber(data.dailyShiftHours, 24) &&
+        (!('calendarDaysInMonth' in data) || isPosNumber(data.calendarDaysInMonth, 31)) &&
+        isNonNegNumber(data.hourlyRate, 1000000) &&
+        isBoundedString(data.overtimeFormula, 1, 40) &&
+        isPosNumber(data.overtimeMultiplier, 5) &&
+        isNonNegNumber(data.workedHours, 744) &&
+        isNonNegNumber(data.overtimeHours, 744) &&
+        (!('pendingOvertimeHours' in data) || isNonNegNumber(data.pendingOvertimeHours, 744)) &&
+        isNonNegNumber(data.overtimePay, 100000000) &&
+        isNonNegNumber(data.allowancesTotal, 100000000) &&
+        isNonNegNumber(data.bonusesTotal, 100000000) &&
+        isNonNegNumber(data.deductionsTotal, 100000000) &&
+        isNonNegNumber(data.unpaidOffDays, 31) &&
+        isNonNegNumber(data.unpaidDeduction, 100000000) &&
+        (!('halfDayCount' in data) || isNonNegNumber(data.halfDayCount, 31)) &&
+        (!('halfDayDeduction' in data) || isNonNegNumber(data.halfDayDeduction, 100000000)) &&
+        (!('leaveUnpaidDays' in data) || isNonNegNumber(data.leaveUnpaidDays, 31)) &&
+        (!('leaveDeduction' in data) || isNonNegNumber(data.leaveDeduction, 100000000)) &&
+        (!('loanDeductionsTotal' in data) || isNonNegNumber(data.loanDeductionsTotal, 100000000)) &&
+        (!('loanRepaymentBreakdown' in data) || (data.loanRepaymentBreakdown is list && data.loanRepaymentBreakdown.size() <= 20)) &&
+        (!('statutoryDeductionsTotal' in data) || isNonNegNumber(data.statutoryDeductionsTotal, 100000000)) &&
+        (!('statutoryBreakdown' in data) || (data.statutoryBreakdown is list && data.statutoryBreakdown.size() <= 20)) &&
+        (!('latePolicySuggestedCount' in data) || isNonNegNumber(data.latePolicySuggestedCount, 31)) &&
+        (!('latePolicySuggestedDeduction' in data) || isNonNegNumber(data.latePolicySuggestedDeduction, 100000000)) &&
+        isNonNegNumber(data.paidHolidayDays, 31) &&
+        isNonNegNumber(data.lateCount, 31) &&
+        isNonNegNumber(data.lateMinutesTotal, 20000) &&
+        isOptionalBoundedString(data, 'lateNotes', 800) &&
+        isOptionalBoundedString(data, 'holidayNotes', 800) &&
+        isOptionalBoundedString(data, 'shiftNotes', 800) &&
+        data.adjustmentBreakdown is list &&
+        data.adjustmentBreakdown.size() <= 40 &&
+        (data.adjustmentBreakdown.size() == 0 || data.adjustmentBreakdown[0] is map) &&
+        isNonNegNumber(data.netPayable, 100000000) &&
+        (!('paidAmount' in data) || isNonNegNumber(data.paidAmount, 100000000)) &&
+        (!('dueAmount' in data) || isNonNegNumber(data.dueAmount, 100000000)) &&
+        data.payoutStatus in ['draft', 'approved', 'unpaid', 'partial', 'paid'] &&
+        (!('publishedToEmployee' in data) || data.publishedToEmployee is bool) &&
+        isOptionalBoundedString(data, 'paidAt', 40) &&
+        isOptionalBoundedString(data, 'ledgerEntryId', 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPayrollLock(data) {
+      return data.keys().hasAll(['period', 'runId', 'lockedAt', 'lockedBy']) &&
+        data.keys().hasOnly(['period', 'runId', 'lockedAt', 'lockedBy']) &&
+        isBoundedString(data.period, 7, 7) &&
+        isBoundedString(data.runId, 1, 64) &&
+        isBoundedString(data.lockedAt, 10, 40) &&
+        isBoundedString(data.lockedBy, 1, 128);
+    }
+
+    function isValidPayrollPayout(data) {
+      return data.keys().hasAll([
+          'payrollItemId', 'runId', 'period', 'employeeId', 'employeeCode', 'employeeName',
+          'amount', 'paymentMethod', 'paidAt', 'recordedBy', 'ledgerEntryId', 'idempotencyKey', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'payrollItemId', 'runId', 'period', 'employeeId', 'employeeCode', 'employeeName',
+          'amount', 'paymentMethod', 'referenceNo', 'paidAt', 'recordedBy', 'notes',
+          'ledgerEntryId', 'idempotencyKey', 'createdAt'
+        ]) &&
+        isBoundedString(data.payrollItemId, 1, 128) &&
+        isBoundedString(data.runId, 1, 64) &&
+        isBoundedString(data.period, 7, 7) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isPosNumber(data.amount, 1000000000) &&
+        data.paymentMethod in ['cash', 'bank_transfer', 'jazzcash', 'easypaisa', 'cheque', 'other'] &&
+        isOptionalBoundedString(data, 'referenceNo', 100) &&
+        isBoundedString(data.paidAt, 10, 40) &&
+        isBoundedString(data.recordedBy, 1, 128) &&
+        isOptionalBoundedString(data, 'notes', 300) &&
+        isBoundedString(data.ledgerEntryId, 1, 128) &&
+        isBoundedString(data.idempotencyKey, 4, 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidFnfSettlement(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeCode', 'employeeName', 'exitDate',
+          'proratedSalary', 'leaveEncashment', 'overtimeDue',
+          'pendingLoanDeduction', 'manualAdjustments', 'netSettlement',
+          'status', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeCode', 'employeeName', 'exitDate',
+          'proratedSalary', 'leaveEncashment', 'overtimeDue',
+          'pendingLoanDeduction', 'manualAdjustments', 'netSettlement',
+          'status', 'settledAt', 'approvedBy', 'notes',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isBoundedString(data.exitDate, 10, 10) &&
+        isNonNegNumber(data.proratedSalary, 100000000) &&
+        isNonNegNumber(data.leaveEncashment, 100000000) &&
+        isNonNegNumber(data.overtimeDue, 100000000) &&
+        isNonNegNumber(data.pendingLoanDeduction, 100000000) &&
+        isAnyNumber(data.manualAdjustments, -100000000, 100000000) &&
+        isAnyNumber(data.netSettlement, -100000000, 100000000) &&
+        data.status in ['draft', 'approved', 'paid'] &&
+        isOptionalBoundedString(data, 'settledAt', 40) &&
+        isOptionalBoundedString(data, 'approvedBy', 128) &&
+        isOptionalBoundedString(data, 'notes', 500) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidStatutoryRule(data) {
+      return data.keys().hasAll([
+          'code', 'label', 'isEnabled', 'calcMode', 'value',
+          'minSalaryThreshold', 'effectiveFrom', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'code', 'label', 'isEnabled', 'calcMode', 'value',
+          'minSalaryThreshold', 'effectiveFrom', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.code in ['tax', 'eobi', 'provident_fund', 'custom'] &&
+        isBoundedString(data.label, 2, 80) &&
+        data.isEnabled is bool &&
+        data.calcMode in ['fixed', 'percent_of_basic'] &&
+        isNonNegNumber(data.value, 10000000) &&
+        isNonNegNumber(data.minSalaryThreshold, 100000000) &&
+        isBoundedString(data.effectiveFrom, 10, 10) &&
+        data.updatedAt is timestamp &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidCashLedger(data) {
+      return data.keys().hasAll([
+          'date', 'direction', 'category', 'amount', 'paymentMethod', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'date', 'direction', 'category', 'amount', 'employeeId', 'employeeCode',
+          'employeeName', 'paymentMethod', 'reference', 'notes', 'payrollRunId',
+          'payrollItemId', 'createdAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.date, 10, 10) &&
+        data.direction in ['out', 'in'] &&
+        data.category in ['salary', 'loan_advance', 'allowance', 'bonus', 'loan_repayment', 'other'] &&
+        isPosNumber(data.amount, 1000000000) &&
+        isOptionalBoundedString(data, 'employeeId', 128) &&
+        isOptionalBoundedString(data, 'employeeCode', 24) &&
+        isOptionalBoundedString(data, 'employeeName', 120) &&
+        data.paymentMethod in ['bank_transfer', 'cash', 'jazzcash', 'easypaisa', 'cheque', 'other'] &&
+        isOptionalBoundedString(data, 'reference', 100) &&
+        isOptionalBoundedString(data, 'notes', 400) &&
+        isOptionalBoundedString(data, 'payrollRunId', 64) &&
+        isOptionalBoundedString(data, 'payrollItemId', 128) &&
+        data.createdAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'action', 'entityType', 'entityId', 'summary', 'actorUid', 'actorEmail', 'timestamp'
+        ]) &&
+        data.keys().hasOnly([
+          'action', 'entityType', 'entityId', 'summary', 'actorUid', 'actorEmail',
+          'metadataJson', 'timestamp'
+        ]) &&
+        isBoundedString(data.action, 2, 80) &&
+        isBoundedString(data.entityType, 2, 40) &&
+        isBoundedString(data.entityId, 0, 128) &&
+        isBoundedString(data.summary, 2, 300) &&
+        isBoundedString(data.actorUid, 1, 128) &&
+        isBoundedString(data.actorEmail, 3, 160) &&
+        isOptionalBoundedString(data, 'metadataJson', 2000) &&
+        data.timestamp is timestamp;
+    }
+
+    function isValidAlertDismissal(data) {
+      return data.keys().hasAll(['uid', 'alertKey', 'snoozedUntil', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'alertKey', 'snoozedUntil', 'updatedAt']) &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.alertKey, 2, 80) &&
+        isBoundedString(data.snoozedUntil, 10, 40) &&
+        data.updatedAt is timestamp;
+    }
+
+    // ---------- Connection Probe ----------
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // ---------- Deprecated Shared Kiosk Collections (Locked) ----------
+    match /kiosk_directory/{docId} {
+      allow read, write: if false;
+    }
+    match /kiosk_pins/{docId} {
+      allow read, write: if false;
+    }
+
+    // ---------- Admins ----------
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isVerifiedUser() && (request.auth.uid == uid || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(uid) && isSuperAdmin() && isValidAdminMarker(incoming()) &&
+        incoming().uid == uid && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(uid) && isSuperAdmin();
+    }
+
+    // ---------- Multi-Admin Profiles (Owner manages roles) ----------
+    match /profiles/{uid} {
+      allow get: if isValidId(uid) && isVerifiedUser() && (request.auth.uid == uid || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(uid) && isVerifiedUser() && isValidProfile(incoming()) &&
+        incoming().uid == uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (isSuperAdmin() || (request.auth.uid == uid && incoming().role in ['super_admin', 'admin'] && isBootstrapAdmin()));
+      allow update: if isValidProfile(incoming()) && isValidId(uid) && isSuperAdmin() &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'email', 'updatedAt']);
+      allow delete: if isValidId(uid) && isSuperAdmin() && uid != request.auth.uid;
+    }
+
+    // ---------- Portal Feature Flags ----------
+    match /portal_flags/{flagId} {
+      allow get: if isValidId(flagId) && flagId == 'global' && isVerifiedUser() && (
+        isStaff() || hasEmployeeSelfProfile()
+      );
+      allow list: if isStaff();
+      allow create: if isValidId(flagId) && flagId == 'global' && isSuperAdmin() &&
+        isValidPortalFlags(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid;
+      allow update: if isValidPortalFlags(incoming()) && isValidId(flagId) && flagId == 'global' &&
+        isSuperAdmin() &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'employeePayslipAccessEnabled', 'employeeLeaveRequestEnabled', 'breakPolicyMode',
+          'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    // ---------- Employee Portal Invites ----------
+    match /employee_invites/{inviteKey} {
+      allow get: if isValidId(inviteKey) && (
+        isStaff() || (isVerifiedUser() && existing().email == request.auth.token.email)
+      );
+      allow list: if isHrOrOwner();
+      allow create: if isValidId(inviteKey) && isHrOrOwner() && isValidEmployeeInvite(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().createdBy == request.auth.uid;
+      allow update: if isValidEmployeeInvite(incoming()) && isValidId(inviteKey) && isHrOrOwner() &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'code', 'email', 'fullName', 'role', 'photoUrl',
+          'currentShiftLabel', 'standardStartTime', 'dailyShiftHours', 'status', 'updatedAt'
+        ]);
+      allow delete: if isValidId(inviteKey) && isHrOrOwner();
+    }
+
+    // ---------- Employee Self Profiles (/me RBAC Anchor) ----------
+    match /employee_self_profiles/{uid} {
+      allow get: if isValidId(uid) && isVerifiedUser() && (request.auth.uid == uid || isStaff());
+      allow list: if isStaff();
+      allow create: if isValidId(uid) && isVerifiedUser() && isValidEmployeeSelfProfile(incoming()) &&
+        request.auth.uid == uid &&
+        incoming().uid == uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/employee_invites/$(incoming().inviteKey)) &&
+        get(/databases/$(database)/documents/employee_invites/$(incoming().inviteKey)).data.email == request.auth.token.email &&
+        get(/databases/$(database)/documents/employee_invites/$(incoming().inviteKey)).data.employeeId == incoming().employeeId &&
+        get(/databases/$(database)/documents/employee_invites/$(incoming().inviteKey)).data.status == 'active';
+      allow update: if isValidEmployeeSelfProfile(incoming()) && isValidId(uid) && isHrOrOwner() &&
+        incoming().uid == existing().uid &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'code', 'fullName', 'role', 'photoUrl', 'currentShiftLabel',
+          'standardStartTime', 'dailyShiftHours', 'status', 'updatedAt'
+        ]);
+      allow delete: if isValidId(uid) && isSuperAdmin();
+    }
+
+    // ---------- Settings (Owner only writes; Staff reads) ----------
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(settingId) && isSuperAdmin() && isValidSettings(incoming()) &&
+        incoming().updatedAt == request.time && incoming().updatedBy == request.auth.uid;
+      allow update: if isValidSettings(incoming()) && isValidId(settingId) && isSuperAdmin() &&
+        incoming().updatedAt == request.time && incoming().updatedBy == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'companyName', 'companyAddress', 'timezone', 'currency', 'overtimeFormula',
+          'overtimeMultiplier', 'defaultMonthlyHours', 'defaultDailyShiftHours',
+          'graceMinutes', 'overtimeGraceMinutes', 'earlyLeaveGraceMinutes',
+          'lateThresholdCount', 'latePenaltyMode', 'latePenaltyValue',
+          'halfDayDeductionMode', 'halfDayDeductionValue', 'missingCheckoutHours',
+          'breakPolicyMode', 'defaultBreakMinutes', 'fixedBreakThresholdMinutes',
+          'employeePayslipAccessEnabled', 'employeeLeaveRequestEnabled',
+          'standardStartTime', 'workingDaysPerMonth', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    // ---------- Employees (Staff reads; HR/Owner writes; Owner deletes) ----------
+    match /employees/{employeeId} {
+      allow get: if isValidId(employeeId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(employeeId) && isHrOrOwner() && isValidEmployee(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().createdBy == request.auth.uid;
+      allow update: if isValidEmployee(incoming()) && isValidId(employeeId) && isHrOrOwner() &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'code', 'fullName', 'role', 'department', 'phone', 'email', 'photoUrl',
+          'bankName', 'bankAccountTitle', 'bankAccountNumber',
+          'baseMonthlySalary', 'dailyShiftHours', 'monthlyShiftHours',
+          'standardStartTime', 'status', 'employmentStatus', 'joinDate', 'leftDate',
+          'exitDate', 'exitReason', 'currentShiftLabel', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isValidId(employeeId) && isSuperAdmin();
+    }
+
+    // ---------- Employee Salary History (Immutable Timeline) ----------
+    match /employee_salary_history/{historyId} {
+      allow get: if isValidId(historyId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(historyId) && isHrOrOwner() && isValidSalaryHistory(incoming()) &&
+        incoming().changedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/employees/$(incoming().employeeId));
+      allow update: if isValidSalaryHistory(incoming()) && isValidId(historyId) && isHrOrOwner() &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().monthlySalary == existing().monthlySalary &&
+        incoming().standardShiftHours == existing().standardShiftHours &&
+        incoming().effectiveFrom == existing().effectiveFrom &&
+        incoming().changedBy == existing().changedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['effectiveTo']);
+      allow delete: if false;
+    }
+
+    // ---------- Employee Documents Vault Metadata (HR/Owner only write; Staff read) ----------
+    match /employee_documents/{docId} {
+      allow get: if isValidId(docId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(docId) && isHrOrOwner() && isValidEmployeeDocument(incoming()) &&
+        incoming().uploadedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/employees/$(incoming().employeeId));
+      allow update: if isValidEmployeeDocument(incoming()) && isValidId(docId) && isHrOrOwner() &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().storagePath == existing().storagePath &&
+        incoming().uploadedBy == existing().uploadedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['docType', 'title', 'downloadUrl', 'notes']);
+      allow delete: if isValidId(docId) && isHrOrOwner();
+    }
+
+    // ---------- Shift Assignments ----------
+    match /shift_assignments/{assignmentId} {
+      allow get: if isValidId(assignmentId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(assignmentId) && isHrOrOwner() && isValidShiftAssignment(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().createdBy == request.auth.uid &&
+        exists(/databases/$(database)/documents/employees/$(incoming().employeeId));
+      allow update: if isValidShiftAssignment(incoming()) && isValidId(assignmentId) && isHrOrOwner() &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'employeeCode', 'employeeName', 'shiftLabel', 'startDate', 'endDate',
+          'expectedStart', 'expectedEnd', 'shiftHours', 'notes'
+        ]);
+      allow delete: if isValidId(assignmentId) && isHrOrOwner();
+    }
+
+    // ---------- Attendance Logs (Locked Period Safeguard + Row-Level /me Isolation) ----------
+    match /attendance_logs/{logId} {
+      allow get: if isValidId(logId) && (
+        isStaff() || (hasEmployeeSelfProfile() && existing().employeeId == myEmployeeId())
+      );
+      allow list: if isStaff() || (
+        hasEmployeeSelfProfile() && resource.data.employeeId == myEmployeeId()
+      );
+      allow create: if isValidId(logId) && isValidAttendanceLog(incoming()) &&
+        !isPeriodLocked(incoming().workDate[0:7]) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid &&
+        (
+          (isHrOrOwner() && exists(/databases/$(database)/documents/employees/$(incoming().employeeId))) ||
+          (
+            hasEmployeeSelfProfile() &&
+            incoming().employeeId == myEmployeeId() &&
+            incoming().source == 'portal' &&
+            incoming().overtimeStatus in ['none', 'pending'] &&
+            incoming().approvedOvertimeMinutes == 0
+          )
+        );
+      allow update: if isValidAttendanceLog(incoming()) && isValidId(logId) &&
+        !isPeriodLocked(existing().workDate[0:7]) &&
+        !isPeriodLocked(incoming().workDate[0:7]) &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid &&
+        (
+          (
+            isHrOrOwner() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'employeeCode', 'employeeName', 'workDate', 'checkInIso', 'checkOutIso',
+              'workedMinutes', 'expectedShiftMinutes', 'overtimeMinutes',
+              'approvedOvertimeMinutes', 'overtimeStatus', 'overtimeApprovedBy', 'overtimeApprovedAt',
+              'lateMinutes', 'earlyLeaveMinutes', 'attendanceFlag', 'policyOverrideReason',
+              'punchStatus', 'resolvedBy', 'resolvedAt', 'resolutionNote', 'missingCheckoutWaived',
+              'status', 'shiftLabel', 'source', 'notes', 'isHoliday', 'holidayTitle',
+              'updatedAt', 'updatedBy'
+            ])
+          ) ||
+          (
+            hasEmployeeSelfProfile() &&
+            existing().employeeId == myEmployeeId() &&
+            existing().checkOutIso == '' &&
+            incoming().checkInIso == existing().checkInIso &&
+            incoming().source == existing().source &&
+            incoming().overtimeStatus in ['none', 'pending'] &&
+            incoming().approvedOvertimeMinutes == 0 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'checkOutIso', 'workedMinutes', 'overtimeMinutes', 'overtimeStatus',
+              'approvedOvertimeMinutes', 'earlyLeaveMinutes', 'attendanceFlag', 'punchStatus',
+              'status', 'updatedAt', 'updatedBy'
+            ])
+          )
+        );
+      allow delete: if isValidId(logId) && isHrOrOwner() && !isPeriodLocked(existing().workDate[0:7]);
+    }
+
+    // ---------- Attendance Breaks ----------
+    match /attendance_breaks/{breakId} {
+      allow get: if isValidId(breakId) && (
+        isStaff() || (hasEmployeeSelfProfile() && existing().employeeId == myEmployeeId())
+      );
+      allow list: if isStaff() || (
+        hasEmployeeSelfProfile() && resource.data.employeeId == myEmployeeId()
+      );
+      allow create: if isValidId(breakId) && isValidAttendanceBreak(incoming()) &&
+        !isPeriodLocked(incoming().workDate[0:7]) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid &&
+        (
+          isHrOrOwner() || (hasEmployeeSelfProfile() && incoming().employeeId == myEmployeeId())
+        );
+      allow update: if isValidAttendanceBreak(incoming()) && isValidId(breakId) &&
+        !isPeriodLocked(existing().workDate[0:7]) &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().attendanceLogId == existing().attendanceLogId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid &&
+        (
+          (
+            isHrOrOwner() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'breakEndAt', 'durationMinutes', 'isPaid', 'breakType', 'updatedAt', 'updatedBy'
+            ])
+          ) || (
+            hasEmployeeSelfProfile() &&
+            existing().employeeId == myEmployeeId() &&
+            existing().breakEndAt == '' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'breakEndAt', 'durationMinutes', 'updatedAt', 'updatedBy'
+            ])
+          )
+        );
+      allow delete: if isValidId(breakId) && isHrOrOwner() && !isPeriodLocked(existing().workDate[0:7]);
+    }
+
+    // ---------- Attendance Correction Requests ----------
+    match /attendance_correction_requests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isStaff() || (hasEmployeeSelfProfile() && existing().employeeId == myEmployeeId())
+      );
+      allow list: if isStaff() || (
+        hasEmployeeSelfProfile() && resource.data.employeeId == myEmployeeId()
+      );
+      allow create: if isValidId(requestId) && isValidCorrectionRequest(incoming()) &&
+        !isPeriodLocked(incoming().requestDate[0:7]) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().createdBy == request.auth.uid &&
+        (
+          isHrOrOwner() || (
+            hasEmployeeSelfProfile() &&
+            incoming().employeeId == myEmployeeId() &&
+            incoming().status == 'pending'
+          )
+        );
+      allow update: if isValidCorrectionRequest(incoming()) && isValidId(requestId) &&
+        isHrOrOwner() &&
+        !isPeriodLocked(existing().requestDate[0:7]) &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'reviewedBy', 'reviewedAt', 'reviewNote', 'updatedAt'
+        ]);
+      allow delete: if isValidId(requestId) && isSuperAdmin();
+    }
+
+    // ---------- Holidays & Off-Days ----------
+    match /holidays/{holidayId} {
+      allow get: if isValidId(holidayId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(holidayId) && isHrOrOwner() && isValidHoliday(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().createdBy == request.auth.uid;
+      allow update: if isValidHoliday(incoming()) && isValidId(holidayId) && isHrOrOwner() &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'date', 'type', 'isPaid', 'scope', 'employeeIds', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isValidId(holidayId) && isHrOrOwner();
+    }
+
+    // ---------- Leave Types ----------
+    match /leave_types/{typeId} {
+      allow get: if isValidId(typeId) && (
+        isStaff() || (hasEmployeeSelfProfile() && existing().isActive == true)
+      );
+      allow list: if isStaff() || (
+        hasEmployeeSelfProfile() && resource.data.isActive == true
+      );
+      allow create: if isValidId(typeId) && isHrOrOwner() && isValidLeaveType(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().createdBy == request.auth.uid;
+      allow update: if isValidLeaveType(incoming()) && isValidId(typeId) && isHrOrOwner() &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'code', 'name', 'isPaid', 'annualQuota', 'accrualMode', 'isActive', 'updatedAt'
+        ]);
+      allow delete: if isValidId(typeId) && isSuperAdmin();
+    }
+
+    // ---------- Leave Balances ----------
+    match /leave_balances/{balanceId} {
+      allow get: if isValidId(balanceId) && (
+        isStaff() || (hasEmployeeSelfProfile() && existing().employeeId == myEmployeeId())
+      );
+      allow list: if isStaff() || (
+        hasEmployeeSelfProfile() && resource.data.employeeId == myEmployeeId()
+      );
+      allow create: if isValidId(balanceId) && isHrOrOwner() && isValidLeaveBalance(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid &&
+        exists(/databases/$(database)/documents/employees/$(incoming().employeeId));
+      allow update: if isValidLeaveBalance(incoming()) && isValidId(balanceId) && isHrOrOwner() &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().leaveTypeId == existing().leaveTypeId &&
+        incoming().year == existing().year &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'employeeCode', 'employeeName', 'leaveTypeCode', 'allocated', 'used', 'pending', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if isValidId(balanceId) && isSuperAdmin();
+    }
+
+    // ---------- Leave Requests ----------
+    match /leave_requests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isStaff() || (hasEmployeeSelfProfile() && existing().employeeId == myEmployeeId())
+      );
+      allow list: if isStaff() || (
+        hasEmployeeSelfProfile() && resource.data.employeeId == myEmployeeId()
+      );
+      allow create: if isValidId(requestId) && isValidLeaveRequest(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().createdBy == request.auth.uid &&
+        (
+          (isHrOrOwner() && exists(/databases/$(database)/documents/employees/$(incoming().employeeId))) ||
+          (
+            hasEmployeeSelfProfile() &&
+            leaveRequestEnabled() &&
+            incoming().employeeId == myEmployeeId() &&
+            incoming().status == 'pending' &&
+            incoming().unpaidOverflowDays == 0
+          )
+        );
+      allow update: if isValidLeaveRequest(incoming()) && isValidId(requestId) &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isHrOrOwner() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'unpaidOverflowDays', 'approvedBy', 'approvedAt', 'rejectionReason', 'updatedAt'
+            ])
+          ) ||
+          (
+            hasEmployeeSelfProfile() &&
+            existing().employeeId == myEmployeeId() &&
+            existing().status == 'pending' &&
+            incoming().status == 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(requestId) && isSuperAdmin();
+    }
+
+    // ---------- Loans & Advances (Accountant/Owner write; Staff read) ----------
+    match /loans/{loanId} {
+      allow get: if isValidId(loanId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(loanId) && isAccountantOrOwner() && isValidLoan(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().createdBy == request.auth.uid &&
+        exists(/databases/$(database)/documents/employees/$(incoming().employeeId));
+      allow update: if isValidLoan(incoming()) && isValidId(loanId) && isAccountantOrOwner() &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'monthlyInstallment', 'status', 'approvedBy', 'approvedAt', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isValidId(loanId) && isSuperAdmin() && existing().status == 'draft';
+    }
+
+    // ---------- Loan Repayments (Immutable Append-Only Ledger) ----------
+    match /loan_repayments/{repaymentId} {
+      allow get: if isValidId(repaymentId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(repaymentId) && isAccountantOrOwner() && isValidLoanRepayment(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().createdBy == request.auth.uid &&
+        exists(/databases/$(database)/documents/loans/$(incoming().loanId));
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // ---------- Payroll Adjustments (Arrears supported) ----------
+    match /payroll_adjustments/{adjustmentId} {
+      allow get: if isValidId(adjustmentId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(adjustmentId) && (isAccountantOrOwner() || isHrOrOwner()) && isValidAdjustment(incoming()) &&
+        !isPeriodLocked(incoming().period) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().createdBy == request.auth.uid &&
+        exists(/databases/$(database)/documents/employees/$(incoming().employeeId));
+      allow update: if isValidAdjustment(incoming()) && isValidId(adjustmentId) && isAccountantOrOwner() &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        (existing().status != 'applied' || isSuperAdmin()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'period', 'category', 'subType', 'amount', 'reason', 'status',
+          'appliedRunId', 'isArrear', 'sourcePeriod', 'updatedAt'
+        ]);
+      allow delete: if isValidId(adjustmentId) && isAccountantOrOwner() && (existing().status != 'applied' || isSuperAdmin());
+    }
+
+    // ---------- Payroll Locks (Immutable period safeguard markers) ----------
+    match /payroll_locks/{period} {
+      allow get: if isValidId(period) && (isStaff() || hasEmployeeSelfProfile());
+      allow list: if isStaff();
+      allow create: if isValidId(period) && period.matches('^[0-9]{4}-[0-9]{2}$') && isSuperAdmin() && isValidPayrollLock(incoming()) &&
+        incoming().period == period &&
+        incoming().lockedBy == request.auth.uid;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // ---------- Payroll Runs (Accountant/Owner drafts; Only Owner locks) ----------
+    match /payroll_runs/{runId} {
+      allow get: if isValidId(runId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(runId) && isAccountantOrOwner() && isValidPayrollRun(incoming()) &&
+        incoming().status != 'paid_locked' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().createdBy == request.auth.uid;
+      allow update: if isValidPayrollRun(incoming()) && isValidId(runId) && isAccountantOrOwner() &&
+        incoming().period == existing().period &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        (existing().status != 'paid_locked' || incoming().diff(existing()).affectedKeys().hasOnly(['publishedToEmployees', 'updatedAt'])) &&
+        (incoming().status != 'paid_locked' || isSuperAdmin()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'overtimeFormula', 'overtimeMultiplier', 'totalEmployees',
+          'totalGross', 'totalOvertimePay', 'totalAllowances', 'totalDeductions',
+          'totalNetPayable', 'publishedToEmployees', 'missingCheckoutWaivedBy',
+          'missingCheckoutWaivedReason', 'notes', 'finalizedAt', 'finalizedBy',
+          'lockedAt', 'lockedBy', 'updatedAt'
+        ]);
+      allow delete: if isValidId(runId) && isSuperAdmin() && existing().status == 'draft';
+    }
+
+    // ---------- Payroll Items (Locked math protected; split payout fields updatable by Accountant/Owner) ----------
+    match /payroll_items/{itemId} {
+      allow get: if isValidId(itemId) && (
+        isStaff() || (
+          hasEmployeeSelfProfile() &&
+          payslipAccessEnabled() &&
+          existing().employeeId == myEmployeeId() &&
+          existing().publishedToEmployee == true
+        )
+      );
+      allow list: if isStaff() || (
+        hasEmployeeSelfProfile() &&
+        payslipAccessEnabled() &&
+        resource.data.employeeId == myEmployeeId() &&
+        resource.data.publishedToEmployee == true
+      );
+      allow create: if isValidId(itemId) && isAccountantOrOwner() && isValidPayrollItem(incoming()) &&
+        !isPeriodLocked(incoming().period) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/payroll_runs/$(incoming().runId));
+      allow update: if isValidPayrollItem(incoming()) && isValidId(itemId) && isAccountantOrOwner() &&
+        incoming().runId == existing().runId &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (!('paidAmount' in incoming()) || incoming().paidAmount <= existing().netPayable) &&
+        (
+          !isPeriodLocked(existing().period) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'paidAmount', 'dueAmount', 'payoutStatus', 'publishedToEmployee',
+            'paidAt', 'ledgerEntryId', 'updatedAt'
+          ])
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'employeeCode', 'employeeName', 'employeeRole', 'bankSummary',
+          'baseSalary', 'proratedBase', 'isProrated', 'eligibleCalendarDays',
+          'standardMonthlyHours', 'dailyShiftHours', 'calendarDaysInMonth', 'hourlyRate',
+          'overtimeFormula', 'overtimeMultiplier', 'workedHours', 'overtimeHours',
+          'pendingOvertimeHours', 'overtimePay', 'allowancesTotal', 'bonusesTotal',
+          'deductionsTotal', 'unpaidOffDays', 'unpaidDeduction',
+          'halfDayCount', 'halfDayDeduction', 'leaveUnpaidDays', 'leaveDeduction',
+          'loanDeductionsTotal', 'loanRepaymentBreakdown',
+          'statutoryDeductionsTotal', 'statutoryBreakdown',
+          'latePolicySuggestedCount', 'latePolicySuggestedDeduction',
+          'paidHolidayDays', 'lateCount', 'lateMinutesTotal', 'lateNotes', 'holidayNotes', 'shiftNotes',
+          'adjustmentBreakdown', 'netPayable', 'paidAmount', 'dueAmount',
+          'payoutStatus', 'publishedToEmployee', 'paidAt', 'ledgerEntryId', 'updatedAt'
+        ]);
+      allow delete: if isValidId(itemId) && isSuperAdmin() && existing().payoutStatus == 'draft' && !isPeriodLocked(existing().period);
+    }
+
+    // ---------- Partial / Split Payroll Payouts (Append-Only, Accountant/Owner only) ----------
+    match /payroll_payouts/{payoutId} {
+      allow get: if isValidId(payoutId) && isAccountantOrOwner();
+      allow list: if isAccountantOrOwner();
+      allow create: if isValidId(payoutId) && isAccountantOrOwner() && isValidPayrollPayout(incoming()) &&
+        incoming().recordedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/payroll_items/$(incoming().payrollItemId));
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // ---------- Full & Final Settlements (Accountant/Owner write; Staff read) ----------
+    match /fnf_settlements/{settlementId} {
+      allow get: if isValidId(settlementId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(settlementId) && isAccountantOrOwner() && isValidFnfSettlement(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().createdBy == request.auth.uid &&
+        exists(/databases/$(database)/documents/employees/$(incoming().employeeId));
+      allow update: if isValidFnfSettlement(incoming()) && isValidId(settlementId) && isAccountantOrOwner() &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().updatedAt == request.time &&
+        (existing().status != 'paid' || isSuperAdmin()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'proratedSalary', 'leaveEncashment', 'overtimeDue',
+          'pendingLoanDeduction', 'manualAdjustments', 'netSettlement',
+          'status', 'settledAt', 'approvedBy', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isValidId(settlementId) && isSuperAdmin() && existing().status == 'draft';
+    }
+
+    // ---------- Statutory Deduction Rules (Owner writes; Staff reads) ----------
+    match /statutory_deduction_rules/{ruleId} {
+      allow get: if isValidId(ruleId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(ruleId) && isSuperAdmin() && isValidStatutoryRule(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid;
+      allow update: if isValidStatutoryRule(incoming()) && isValidId(ruleId) && isSuperAdmin() &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'code', 'label', 'isEnabled', 'calcMode', 'value',
+          'minSalaryThreshold', 'effectiveFrom', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if isValidId(ruleId) && isSuperAdmin();
+    }
+
+    // ---------- Cash Ledger (Accountant/Owner write & read; Owner edit/delete) ----------
+    match /cash_ledger/{entryId} {
+      allow get: if isValidId(entryId) && isAccountantOrOwner();
+      allow list: if isAccountantOrOwner();
+      allow create: if isValidId(entryId) && isAccountantOrOwner() && isValidCashLedger(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().createdBy == request.auth.uid;
+      allow update: if isValidCashLedger(incoming()) && isValidId(entryId) && isSuperAdmin() &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'date', 'direction', 'category', 'amount', 'employeeId', 'employeeCode',
+          'employeeName', 'paymentMethod', 'reference', 'notes'
+        ]);
+      allow delete: if isValidId(entryId) && isSuperAdmin();
+    }
+
+    // ---------- Immutable Audit Logs (Owner reads all; Staff appends) ----------
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(logId) && isStaff() && isValidAuditLog(incoming()) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().actorEmail == request.auth.token.email &&
+        incoming().timestamp == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // ---------- Per-User Alert Dismissals ----------
+    match /alert_dismissals/{dismissalId} {
+      allow get: if isValidId(dismissalId) && isStaff() && existing().uid == request.auth.uid;
+      allow list: if isStaff() && resource.data.uid == request.auth.uid;
+      allow create: if isValidId(dismissalId) && isStaff() && isValidAlertDismissal(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidAlertDismissal(incoming()) && isValidId(dismissalId) && isStaff() &&
+        existing().uid == request.auth.uid &&
+        incoming().uid == existing().uid &&
+        incoming().alertKey == existing().alertKey &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['snoozedUntil', 'updatedAt']);
+      allow delete: if isValidId(dismissalId) && isStaff() && existing().uid == request.auth.uid;
+    }
+  }
+}

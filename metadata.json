@@ -1,0 +1,6 @@
+{
+  "name": "PayLedger HR",
+  "description": "Employee management, shift-flexible attendance kiosk, holidays, payroll engine, printable payslips, cash-flow ledger, and audit logging formatted for PKT (Asia/Karachi).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
