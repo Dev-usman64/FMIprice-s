@@ -3,6 +3,7 @@ import {
   ALLOWED_DOCUMENT_MIME_TYPES,
   isSafeHttpUrl,
   MAX_DOCUMENT_BYTES,
+  normalizePhoneE164,
 } from './security';
 
 export const employeeSchema = z.object({
@@ -304,3 +305,127 @@ export const adminRoleSchema = z.object({
   displayName: z.string().trim().min(2).max(120),
   role: z.enum(['super_admin', 'hr', 'accountant']),
 });
+
+export const loginSchema = z.object({
+  identifier: z.string().trim().min(3, 'Enter your email, username, or phone number').max(160),
+  password: z.string().min(1, 'Enter your password').max(128),
+});
+
+export const signUpSchema = z
+  .object({
+    fullName: z.string().trim().min(2, 'Full name is required (min 2 chars)').max(120),
+    username: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .min(3, 'Username must be at least 3 characters')
+      .max(32, 'Username must be 32 characters or fewer')
+      .regex(/^[a-z0-9_]+$/, 'Use lowercase letters, numbers, and underscores only'),
+    phone: z
+      .string()
+      .trim()
+      .min(7, 'Enter a valid phone number')
+      .max(24)
+      .refine((v) => normalizePhoneE164(v) !== null, 'Enter a valid phone number (e.g. 03001234567 or +923001234567)'),
+    email: z.string().trim().toLowerCase().email('Enter a valid email address').max(160),
+    password: z
+      .string()
+      .min(8, 'Password must be at least 8 characters')
+      .max(128)
+      .refine((v) => /[a-z]/.test(v) && /[A-Z]/.test(v) && /\d/.test(v), {
+        message: 'Include uppercase, lowercase, and at least one number',
+      }),
+    confirmPassword: z.string().min(1, 'Confirm your password'),
+  })
+  .refine((d) => d.password === d.confirmPassword, {
+    message: 'Passwords do not match',
+    path: ['confirmPassword'],
+  });
+
+export const roleDefinitionSchema = z.object({
+  id: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .min(2, 'Role ID must be at least 2 chars')
+    .max(40)
+    .regex(/^[a-z0-9_]+$/, 'Use lowercase letters, numbers, and underscores only'),
+  name: z.string().trim().min(2, 'Role name is required').max(80),
+  description: z.string().trim().max(240).default(''),
+  permissions: z
+    .array(
+      z.enum([
+        'employees.read',
+        'employees.write',
+        'attendance.read_all',
+        'attendance.read_team',
+        'attendance.write',
+        'payroll.read',
+        'payroll.run',
+        'payroll.lock',
+        'loans.manage',
+        'performance.read_team',
+        'performance.write',
+        'roles.manage',
+        'users.approve',
+      ]),
+    )
+    .max(30),
+});
+
+export const userApprovalSchema = z.object({
+  uid: z.string().trim().min(4).max(128),
+  roleId: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .min(2)
+    .max(40)
+    .regex(/^[a-z0-9_]+$/),
+  status: z.enum(['pending_approval', 'active', 'suspended']),
+  departmentId: z.string().trim().max(80).optional().default(''),
+  teamId: z.string().trim().max(80).optional().default(''),
+});
+
+export const portalLeaveSchema = z
+  .object({
+    leaveType: z.enum(['casual', 'sick', 'annual', 'unpaid', 'emergency', 'other']),
+    startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD format'),
+    endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD format'),
+    reason: z.string().trim().min(3, 'Please provide a brief reason (min 3 chars)').max(500),
+  })
+  .refine((d) => d.endDate >= d.startDate, {
+    message: 'End date must be on or after start date',
+    path: ['endDate'],
+  });
+
+export const taskStatusSchema = z.enum(['todo', 'in_progress', 'completed']);
+
+export const employeeTaskCreateSchema = z.object({
+  title: z.string().trim().min(2, 'Task title is required').max(140),
+  description: z.string().trim().min(2, 'Provide task details').max(1500),
+  assigneeUid: z.string().trim().min(2).max(128),
+  assigneeName: z.string().trim().max(120).optional().default(''),
+  teamId: z.string().trim().max(80).optional().default(''),
+  priority: z.enum(['low', 'medium', 'high', 'urgent']).default('medium'),
+  dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD format'),
+});
+
+export const workspaceNotificationSchema = z.object({
+  category: z.enum(['admin', 'hr', 'payroll', 'finance', 'meeting']),
+  title: z.string().trim().min(2, 'Title is required').max(140),
+  message: z.string().trim().min(2, 'Message is required').max(1000),
+  targetScope: z.enum(['all', 'team', 'user']).default('all'),
+  targetTeamId: z.string().trim().max(80).optional().default(''),
+  targetUid: z.string().trim().max(128).optional().default(''),
+  department: z.string().trim().max(80).optional().default(''),
+  meetingDate: z
+    .string()
+    .refine((v) => v === '' || /^\d{4}-\d{2}-\d{2}$/.test(v), 'Use YYYY-MM-DD format')
+    .optional()
+    .default(''),
+  meetingTime: z.string().trim().max(40).optional().default(''),
+  meetingLinkOrLocation: z.string().trim().max(400).optional().default(''),
+});
+
+

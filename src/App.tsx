@@ -25,6 +25,7 @@ import {
   fetchAdjustments,
   fetchAdminProfiles,
   fetchAlertDismissals,
+  fetchAppUsers,
   fetchAttendanceBreaks,
   fetchAttendanceLogs,
   fetchAuditLogs,
@@ -43,6 +44,7 @@ import {
   fetchPayrollLocks,
   fetchPayrollPayouts,
   fetchPayrollRuns,
+  fetchRoles,
   fetchSalaryHistory,
   fetchShiftAssignments,
   fetchStatutoryRules,
@@ -50,11 +52,17 @@ import {
   resolveUserSession,
   seedSampleOfficeData,
 } from './lib/hrService';
-import { canAccessRoute, getRolePermissions, roleLabel } from './lib/rbac';
+import {
+  canAccessRouteWithPermissions,
+  getRolePermissions,
+  roleLabel,
+  type RolePermissions,
+} from './lib/rbac';
 import { sanitizeErrorMessage } from './lib/security';
 import type {
   AlertDismissal,
   AppRoute,
+  AppUser,
   AttendanceBreak,
   AttendanceCorrectionRequest,
   AttendanceLog,
@@ -77,6 +85,7 @@ import type {
   PayrollLock,
   PayrollPayout,
   PayrollRun,
+  RoleDefinition,
   ShiftAssignment,
   StaffRole,
   StatutoryDeductionRule,
@@ -84,6 +93,7 @@ import type {
 } from './types/hr';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SignInView } from './components/SignInView';
+import { PendingApprovalView } from './components/PendingApprovalView';
 import { DashboardView } from './components/DashboardView';
 import { EmployeesView } from './components/EmployeesView';
 import { EmployeeDetailView } from './components/EmployeeDetailView';
@@ -118,6 +128,14 @@ function WorkspaceApp() {
   const [user, setUser] = useState<User | null>(null);
   const [authError, setAuthError] = useState('');
   const [role, setRole] = useState<StaffRole | null>(null);
+  const [roleId, setRoleId] = useState<string>('');
+  const [dynamicPerms, setDynamicPerms] = useState<RolePermissions | null>(null);
+  const [currentAppUser, setCurrentAppUser] = useState<AppUser | null>(null);
+  const [gateState, setGateState] = useState<{
+    mode: 'pending' | 'suspended' | 'unlinked_employee';
+    appUser: AppUser;
+    emailVerified: boolean;
+  } | null>(null);
   const [employeeProfile, setEmployeeProfile] = useState<EmployeeSelfProfile | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [seeding, setSeeding] = useState(false);
@@ -142,6 +160,8 @@ function WorkspaceApp() {
   const [fnfSettlements, setFnfSettlements] = useState<FnfSettlement[]>([]);
   const [statutoryRules, setStatutoryRules] = useState<StatutoryDeductionRule[]>([]);
   const [adminProfiles, setAdminProfiles] = useState<UserProfile[]>([]);
+  const [roles, setRoles] = useState<RoleDefinition[]>([]);
+  const [appUsers, setAppUsers] = useState<AppUser[]>([]);
   const [ledger, setLedger] = useState<CashLedgerEntry[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [leaveTypes, setLeaveTypes] = useState<LeaveType[]>([]);
@@ -159,43 +179,106 @@ function WorkspaceApp() {
     window.setTimeout(() => setToast((curr) => (curr?.text === text ? null : curr)), 3800);
   }, []);
 
+  const applySession = useCallback(async () => {
+    const session = await resolveUserSession();
+    if (!session) {
+      setRole(null);
+      setRoleId('');
+      setDynamicPerms(null);
+      setCurrentAppUser(null);
+      setGateState(null);
+      setEmployeeProfile(null);
+      setAuthError(
+        'This account is not authorized as Admin/HR or linked to an active employee profile. Ask HR to approve your account or add your email.',
+      );
+      return;
+    }
+    if (session.kind === 'pending') {
+      setRole(null);
+      setRoleId('');
+      setDynamicPerms(null);
+      setEmployeeProfile(null);
+      setCurrentAppUser(session.appUser);
+      setGateState({
+        mode: 'pending',
+        appUser: session.appUser,
+        emailVerified: session.emailVerified,
+      });
+      return;
+    }
+    if (session.kind === 'suspended') {
+      setRole(null);
+      setRoleId('');
+      setDynamicPerms(null);
+      setEmployeeProfile(null);
+      setCurrentAppUser(session.appUser);
+      setGateState({
+        mode: 'suspended',
+        appUser: session.appUser,
+        emailVerified: true,
+      });
+      return;
+    }
+    if (session.kind === 'unlinked_employee') {
+      setRole(null);
+      setRoleId('');
+      setDynamicPerms(null);
+      setEmployeeProfile(null);
+      setCurrentAppUser(session.appUser);
+      setGateState({
+        mode: 'unlinked_employee',
+        appUser: session.appUser,
+        emailVerified: session.emailVerified,
+      });
+      return;
+    }
+    if (session.kind === 'employee') {
+      setRole(null);
+      setRoleId('employee');
+      setDynamicPerms(null);
+      setGateState(null);
+      setCurrentAppUser(session.appUser || null);
+      setEmployeeProfile(session.selfProfile);
+      if (window.location.hash !== '#/me') {
+        window.location.hash = '#/me';
+      }
+      return;
+    }
+    setGateState(null);
+    setEmployeeProfile(null);
+    setRole(session.role);
+    setRoleId(session.roleId);
+    setDynamicPerms(session.permissions);
+    setCurrentAppUser(session.appUser || null);
+  }, []);
+
   useEffect(() => {
     testConnection();
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       setAuthError('');
       if (nextUser) {
-        const session = await resolveUserSession();
-        if (!session) {
-          setRole(null);
-          setEmployeeProfile(null);
-          setAuthError(
-            'This Google account is not authorized as Admin/HR or linked to an active employee profile. Ask HR to add your email.',
-          );
-        } else if (session.kind === 'employee') {
-          setRole(null);
-          setEmployeeProfile(session.selfProfile);
-          if (window.location.hash !== '#/me') {
-            window.location.hash = '#/me';
-          }
-        } else {
-          setEmployeeProfile(null);
-          setRole(session.role);
-        }
+        await applySession();
       } else {
         setRole(null);
+        setRoleId('');
+        setDynamicPerms(null);
+        setCurrentAppUser(null);
+        setGateState(null);
         setEmployeeProfile(null);
       }
       setAuthReady(true);
     });
     return unsub;
-  }, []);
+  }, [applySession]);
 
   const refreshAll = useCallback(async () => {
     if (!auth.currentUser || !role) return;
-    const perms = getRolePermissions(role);
+    const perms = dynamicPerms || getRolePermissions(role);
     setLoadingData(true);
     try {
+      const safe = <T,>(promise: Promise<T>, fallback: T) =>
+        promise.catch(() => fallback);
       const [
         nextSettings,
         nextEmps,
@@ -212,6 +295,8 @@ function WorkspaceApp() {
         nextFnf,
         nextStatutory,
         nextAdminProfiles,
+        nextRoles,
+        nextAppUsers,
         nextLedger,
         nextAudit,
         nextLeaveTypes,
@@ -223,31 +308,53 @@ function WorkspaceApp() {
         nextDocs,
         nextDismissals,
       ] = await Promise.all([
-        fetchWorkspaceSettings(),
-        fetchEmployees(),
-        fetchShiftAssignments(),
-        fetchAttendanceLogs(),
-        fetchAttendanceBreaks(),
-        fetchCorrectionRequests(),
-        fetchHolidays(),
-        fetchAdjustments(),
-        fetchPayrollRuns(),
-        fetchPayrollItems(),
-        fetchPayrollLocks(),
-        perms.canRecordPayouts ? fetchPayrollPayouts() : Promise.resolve([]),
-        fetchFnfSettlements(),
-        fetchStatutoryRules(),
-        perms.canManageRoles ? fetchAdminProfiles() : Promise.resolve([]),
-        perms.canManageLedger ? fetchCashLedger() : Promise.resolve([]),
-        perms.canViewAuditLogs ? fetchAuditLogs() : Promise.resolve([]),
-        fetchLeaveTypes(),
-        fetchLeaveBalances(),
-        fetchLeaveRequests(),
-        fetchLoans(),
-        fetchLoanRepayments(),
-        fetchSalaryHistory(),
-        fetchEmployeeDocuments(),
-        fetchAlertDismissals(),
+        safe(fetchWorkspaceSettings(), DEFAULT_SETTINGS),
+        perms.canReadEmployees ? safe(fetchEmployees(), []) : Promise.resolve([]),
+        perms.canReadEmployees || perms.canReadAllAttendance
+          ? safe(fetchShiftAssignments(), [])
+          : Promise.resolve([]),
+        perms.canReadAllAttendance || perms.canReadTeamAttendance
+          ? safe(fetchAttendanceLogs(), [])
+          : Promise.resolve([]),
+        perms.canReadAllAttendance || perms.canReadTeamAttendance
+          ? safe(fetchAttendanceBreaks(), [])
+          : Promise.resolve([]),
+        perms.canReadAllAttendance || perms.canManageAttendance
+          ? safe(fetchCorrectionRequests(), [])
+          : Promise.resolve([]),
+        safe(fetchHolidays(), []),
+        perms.canReadPayroll || perms.canManagePayroll
+          ? safe(fetchAdjustments(), [])
+          : Promise.resolve([]),
+        perms.canReadPayroll || perms.canManagePayroll
+          ? safe(fetchPayrollRuns(), [])
+          : Promise.resolve([]),
+        perms.canReadPayroll || perms.canManagePayroll
+          ? safe(fetchPayrollItems(), [])
+          : Promise.resolve([]),
+        safe(fetchPayrollLocks(), []),
+        perms.canRecordPayouts ? safe(fetchPayrollPayouts(), []) : Promise.resolve([]),
+        perms.canReadPayroll || perms.canManageFnf
+          ? safe(fetchFnfSettlements(), [])
+          : Promise.resolve([]),
+        safe(fetchStatutoryRules(), []),
+        perms.canManageRoles ? safe(fetchAdminProfiles(), []) : Promise.resolve([]),
+        perms.canManageRoles || perms.canApproveUsers
+          ? safe(fetchRoles(), [])
+          : Promise.resolve([]),
+        perms.canApproveUsers || perms.canManageRoles
+          ? safe(fetchAppUsers(), [])
+          : Promise.resolve([]),
+        perms.canManageLedger ? safe(fetchCashLedger(), []) : Promise.resolve([]),
+        perms.canViewAuditLogs ? safe(fetchAuditLogs(), []) : Promise.resolve([]),
+        safe(fetchLeaveTypes(), []),
+        safe(fetchLeaveBalances(), []),
+        safe(fetchLeaveRequests(), []),
+        perms.canManageLoans ? safe(fetchLoans(), []) : Promise.resolve([]),
+        perms.canManageLoans ? safe(fetchLoanRepayments(), []) : Promise.resolve([]),
+        perms.canReadEmployees ? safe(fetchSalaryHistory(), []) : Promise.resolve([]),
+        perms.canReadEmployees ? safe(fetchEmployeeDocuments(), []) : Promise.resolve([]),
+        safe(fetchAlertDismissals(), []),
       ]);
       setSettings(nextSettings);
       setEmployees(nextEmps);
@@ -264,6 +371,8 @@ function WorkspaceApp() {
       setFnfSettlements(nextFnf);
       setStatutoryRules(nextStatutory);
       setAdminProfiles(nextAdminProfiles);
+      setRoles(nextRoles);
+      setAppUsers(nextAppUsers);
       setLedger(nextLedger);
       setAuditLogs(nextAudit);
       setLeaveTypes(nextLeaveTypes);
@@ -280,7 +389,7 @@ function WorkspaceApp() {
     } finally {
       setLoadingData(false);
     }
-  }, [role, notify]);
+  }, [role, dynamicPerms, notify]);
 
   useEffect(() => {
     if (authReady && user && role) {
@@ -328,9 +437,21 @@ function WorkspaceApp() {
     );
   }
 
+  // Pending Approval, Suspended, or Unlinked Employee gate — zero workspace data access
+  if (user && gateState) {
+    return (
+      <PendingApprovalView
+        mode={gateState.mode}
+        appUser={gateState.appUser}
+        emailVerified={gateState.emailVerified}
+        onRefreshStatus={applySession}
+      />
+    );
+  }
+
   // Strictly isolated Employee Portal (/me) — zero admin chrome, salaries, or other staff data
   if (user && employeeProfile) {
-    return <EmployeePortalView selfProfile={employeeProfile} />;
+    return <EmployeePortalView selfProfile={employeeProfile} appUser={currentAppUser} />;
   }
 
   if (!user || !role) {
@@ -344,9 +465,24 @@ function WorkspaceApp() {
     );
   }
 
-  const perms = getRolePermissions(role);
-  const visibleNavItems = NAV_ITEMS.filter((item) => canAccessRoute(role, item.id));
-  const selectedEmployee = employees.find((e) => e.id === selectedEmployeeId) || null;
+  const perms = dynamicPerms || getRolePermissions(role);
+  const activeTeamId = currentAppUser?.teamId?.trim() || '';
+  const visibleEmployees = perms.isTeamScoped
+    ? employees.filter((e) => activeTeamId && (e.teamId === activeTeamId || e.departmentId === activeTeamId))
+    : employees;
+  const visibleEmployeeIds = new Set(visibleEmployees.map((e) => e.id));
+  const visibleAttendanceLogs = perms.isTeamScoped
+    ? attendanceLogs.filter(
+        (l) =>
+          (activeTeamId && l.teamId === activeTeamId) ||
+          visibleEmployeeIds.has(l.employeeId),
+      )
+    : attendanceLogs;
+
+  const visibleNavItems = NAV_ITEMS.filter((item) =>
+    canAccessRouteWithPermissions(perms, item.id),
+  );
+  const selectedEmployee = visibleEmployees.find((e) => e.id === selectedEmployeeId) || null;
   const activeRouteLabel =
     route === 'employee-detail'
       ? selectedEmployee?.fullName || 'Employee Profile'
@@ -399,7 +535,7 @@ function WorkspaceApp() {
               {user.displayName || user.email?.split('@')[0]}
             </div>
             <div className="text-[11px] text-slate-500 truncate">
-              {roleLabel(role)} · PKT
+              {roleLabel(roleId || role, roles)} · PKT
             </div>
           </div>
           <button
@@ -490,8 +626,8 @@ function WorkspaceApp() {
             >
               {route === 'dashboard' && (
                 <DashboardView
-                  employees={employees}
-                  attendanceLogs={attendanceLogs}
+                  employees={visibleEmployees}
+                  attendanceLogs={visibleAttendanceLogs}
                   holidays={holidays}
                   adjustments={adjustments}
                   payrollRuns={payrollRuns}
@@ -510,7 +646,7 @@ function WorkspaceApp() {
               )}
               {route === 'employees' && (
                 <EmployeesView
-                  employees={employees}
+                  employees={visibleEmployees}
                   onSelectEmployee={(emp) => {
                     setSelectedEmployeeId(emp.id);
                     setRoute('employee-detail');
@@ -525,7 +661,7 @@ function WorkspaceApp() {
                   settings={settings}
                   shiftAssignments={shiftAssignments}
                   adjustments={adjustments}
-                  attendanceLogs={attendanceLogs}
+                  attendanceLogs={visibleAttendanceLogs}
                   leaveBalances={leaveBalances}
                   salaryHistory={salaryHistory}
                   employeeDocuments={employeeDocuments}
@@ -540,8 +676,8 @@ function WorkspaceApp() {
               )}
               {route === 'attendance' && (
                 <AttendanceView
-                  employees={employees}
-                  attendanceLogs={attendanceLogs}
+                  employees={visibleEmployees}
+                  attendanceLogs={visibleAttendanceLogs}
                   attendanceBreaks={attendanceBreaks}
                   correctionRequests={correctionRequests}
                   shiftAssignments={shiftAssignments}
@@ -633,17 +769,22 @@ function WorkspaceApp() {
               {route === 'audit' && perms.canViewAuditLogs && (
                 <AuditView auditLogs={auditLogs} />
               )}
-              {route === 'settings' && (perms.canManagePolicies || perms.canManageRoles) && (
-                <SettingsView
-                  settings={settings}
-                  statutoryRules={statutoryRules}
-                  adminProfiles={adminProfiles}
-                  canManageRoles={perms.canManageRoles}
-                  currentUid={user.uid}
-                  onRefresh={refreshAll}
-                  onNotify={notify}
-                />
-              )}
+              {route === 'settings' &&
+                (perms.canManagePolicies || perms.canManageRoles || perms.canApproveUsers) && (
+                  <SettingsView
+                    settings={settings}
+                    statutoryRules={statutoryRules}
+                    adminProfiles={adminProfiles}
+                    roles={roles}
+                    appUsers={appUsers}
+                    canManageRoles={perms.canManageRoles}
+                    canApproveUsers={perms.canApproveUsers}
+                    isSuperAdmin={role === 'super_admin' || roleId === 'super_admin'}
+                    currentUid={user.uid}
+                    onRefresh={refreshAll}
+                    onNotify={notify}
+                  />
+                )}
             </motion.div>
           </AnimatePresence>
         </main>

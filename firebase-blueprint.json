@@ -95,6 +95,8 @@
         "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "role": { "type": "string", "minLength": 1, "maxLength": 80 },
         "department": { "type": "string", "maxLength": 80 },
+        "departmentId": { "type": "string", "maxLength": 80 },
+        "teamId": { "type": "string", "maxLength": 80 },
         "phone": { "type": "string", "maxLength": 32 },
         "email": { "type": "string", "maxLength": 160 },
         "photoUrl": { "type": "string", "maxLength": 400 },
@@ -237,6 +239,11 @@
         "currentShiftLabel": { "type": "string", "maxLength": 40 },
         "standardStartTime": { "type": "string", "maxLength": 5 },
         "dailyShiftHours": { "type": "number" },
+        "department": { "type": "string", "maxLength": 80 },
+        "departmentId": { "type": "string", "maxLength": 80 },
+        "teamId": { "type": "string", "maxLength": 80 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "joinDate": { "type": "string", "maxLength": 10 },
         "status": { "type": "string", "enum": ["active", "left"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -282,6 +289,7 @@
         "employeeId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "employeeCode": { "type": "string", "maxLength": 24 },
         "employeeName": { "type": "string", "maxLength": 120 },
+        "teamId": { "type": "string", "maxLength": 80 },
         "workDate": { "type": "string", "maxLength": 10 },
         "checkInIso": { "type": "string", "maxLength": 40 },
         "checkOutIso": { "type": "string", "maxLength": 40 },
@@ -845,9 +853,214 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "alertKey", "snoozedUntil", "updatedAt"]
+    },
+    "AuthIdentifier": {
+      "title": "Auth Identifier Lookup",
+      "description": "Normalized username or E.164 phone lookup mapping to a Firebase Auth email for non-SMS login.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["username", "phone"] },
+        "identifier": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "identifier", "email", "uid", "createdAt"]
+    },
+    "RoleDefinition": {
+      "title": "Dynamic RBAC Role",
+      "description": "Firestore-backed role definition with granular permission keys.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 240 },
+        "permissions": { "type": "array" },
+        "isSystem": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "description", "permissions", "isSystem", "createdAt", "updatedAt"]
+    },
+    "AppUser": {
+      "title": "Application User",
+      "description": "Self-registered or managed user profile with approval status, roleId, departmentId, and teamId.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "phone": { "type": "string", "minLength": 10, "maxLength": 20 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "roleId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "departmentId": { "type": "string", "maxLength": 80 },
+        "teamId": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["pending_approval", "active", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "username", "phone", "email", "roleId", "status", "createdAt", "updatedAt"]
+    },
+    "EmployeeStats": {
+      "title": "Employee Stats (Spark Low-Read Pre-Aggregation)",
+      "description": "Pre-aggregated lifetime and current-month worked hours/overtime per employee UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "employeeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "totalWorkedMinutes": { "type": "number" },
+        "totalDaysWorked": { "type": "number" },
+        "currentMonthPeriod": { "type": "string", "maxLength": 7 },
+        "currentMonthOvertimeMinutes": { "type": "number" },
+        "currentMonthWorkedMinutes": { "type": "number" },
+        "lastCheckInIso": { "type": "string", "maxLength": 40 },
+        "lastCheckOutIso": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "employeeId",
+        "totalWorkedMinutes",
+        "totalDaysWorked",
+        "currentMonthPeriod",
+        "currentMonthOvertimeMinutes",
+        "currentMonthWorkedMinutes",
+        "updatedAt"
+      ]
+    },
+    "PortalLeave": {
+      "title": "Portal Leave Application",
+      "description": "Employee leave application submitted from /me and reviewed by HR/Team Lead/Admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "employeeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "employeeCode": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "employeeName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "teamId": { "type": "string", "maxLength": 80 },
+        "leaveType": { "type": "string", "enum": ["casual", "sick", "annual", "unpaid", "emergency", "other"] },
+        "startDate": { "type": "string", "maxLength": 10 },
+        "endDate": { "type": "string", "maxLength": 10 },
+        "totalDays": { "type": "number" },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "cancelled"] },
+        "reviewerUid": { "type": "string", "maxLength": 128 },
+        "reviewerName": { "type": "string", "maxLength": 120 },
+        "reviewerRemarks": { "type": "string", "maxLength": 400 },
+        "reviewedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "employeeId",
+        "employeeCode",
+        "employeeName",
+        "leaveType",
+        "startDate",
+        "endDate",
+        "totalDays",
+        "reason",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EmployeeTask": {
+      "title": "Employee Task / To-Do",
+      "description": "Assigned task visible to the assignee (who can update status only) and authorized managers.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "assigneeUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "assigneeName": { "type": "string", "maxLength": 120 },
+        "teamId": { "type": "string", "maxLength": 80 },
+        "assignedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "assignedByName": { "type": "string", "maxLength": 120 },
+        "assignedByRole": { "type": "string", "maxLength": 60 },
+        "priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"] },
+        "dueDate": { "type": "string", "maxLength": 10 },
+        "status": { "type": "string", "enum": ["todo", "in_progress", "completed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "description",
+        "assigneeUid",
+        "assignedByUid",
+        "assignedByName",
+        "assignedByRole",
+        "priority",
+        "dueDate",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceNotification": {
+      "title": "Workspace Notification / Meeting Schedule",
+      "description": "Targeted announcement or meeting schedule across all, team, or individual scope.",
+      "type": "object",
+      "properties": {
+        "category": { "type": "string", "enum": ["admin", "hr", "payroll", "finance", "meeting"] },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "targetScope": { "type": "string", "enum": ["all", "team", "user"] },
+        "targetTeamId": { "type": "string", "maxLength": 80 },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 80 },
+        "meetingDate": { "type": "string", "maxLength": 10 },
+        "meetingTime": { "type": "string", "maxLength": 40 },
+        "meetingLinkOrLocation": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": [
+        "category",
+        "title",
+        "message",
+        "targetScope",
+        "senderName",
+        "createdAt",
+        "createdBy"
+      ]
+    },
+    "NotificationRead": {
+      "title": "Notification Read Marker",
+      "description": "Per-user read receipt for workspace notifications.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "notifId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "readAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "notifId", "readAt"]
+    },
+    "MirrorAttendance": {
+      "title": "Attendance Mirror Record",
+      "description": "Optional UID-scoped attendance check-in/out mirror with locked-period protection.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "employeeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workDate": { "type": "string", "maxLength": 10 },
+        "checkInIso": { "type": "string", "maxLength": 40 },
+        "checkOutIso": { "type": "string", "maxLength": 40 },
+        "workedMinutes": { "type": "number" },
+        "overtimeMinutes": { "type": "number" },
+        "teamId": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "employeeId", "workDate", "checkInIso", "checkOutIso", "workedMinutes", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
+    "/auth_identifiers/{identifierId}": { "schema": { "$ref": "#/entities/AuthIdentifier" }, "description": "Normalized username/phone to email lookup" },
+    "/roles/{roleId}": { "schema": { "$ref": "#/entities/RoleDefinition" }, "description": "Dynamic RBAC roles and permissions" },
+    "/users/{uid}": { "schema": { "$ref": "#/entities/AppUser" }, "description": "Registered user accounts with approval state and roleId" },
     "/admins/{uid}": { "schema": { "$ref": "#/entities/AdminMarker" }, "description": "Super admin markers" },
     "/profiles/{uid}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Admin/HR operator profiles" },
     "/portal_flags/{flagId}": { "schema": { "$ref": "#/entities/PortalFlags" }, "description": "Global non-sensitive employee portal feature flags" },
@@ -859,10 +1072,16 @@
     "/employee_self_profiles/{uid}": { "schema": { "$ref": "#/entities/EmployeeSelfProfile" }, "description": "Bound UID-to-employee self profile for /me isolation" },
     "/shift_assignments/{assignmentId}": { "schema": { "$ref": "#/entities/ShiftAssignment" }, "description": "Mid-month shift segment reference notes" },
     "/attendance_logs/{logId}": { "schema": { "$ref": "#/entities/AttendanceLog" }, "description": "Actual In/Out timestamps, missing-checkout reconciliation, and computed metrics" },
+    "/attendance/{docId}": { "schema": { "$ref": "#/entities/MirrorAttendance" }, "description": "Optional UID-scoped attendance mirror with locked-period protection" },
+    "/employee_stats/{uid}": { "schema": { "$ref": "#/entities/EmployeeStats" }, "description": "Pre-aggregated lifetime and monthly duty/overtime metrics per UID" },
     "/holidays/{holidayId}": { "schema": { "$ref": "#/entities/Holiday" }, "description": "Company/government holidays and off-days" },
     "/leave_types/{typeId}": { "schema": { "$ref": "#/entities/LeaveType" }, "description": "Configurable paid/unpaid leave types" },
     "/leave_balances/{balanceId}": { "schema": { "$ref": "#/entities/LeaveBalance" }, "description": "Annual employee leave balances" },
     "/leave_requests/{requestId}": { "schema": { "$ref": "#/entities/LeaveRequest" }, "description": "Full/half-day leave requests and approval queue" },
+    "/leaves/{leaveId}": { "schema": { "$ref": "#/entities/PortalLeave" }, "description": "Employee portal leave applications and review history" },
+    "/tasks/{taskId}": { "schema": { "$ref": "#/entities/EmployeeTask" }, "description": "Assigned employee tasks/to-dos (status-only self-updates)" },
+    "/notifications/{notifId}": { "schema": { "$ref": "#/entities/WorkspaceNotification" }, "description": "Targeted notifications and meeting schedules" },
+    "/notification_reads/{readId}": { "schema": { "$ref": "#/entities/NotificationRead" }, "description": "Per-user notification read receipts" },
     "/loans/{loanId}": { "schema": { "$ref": "#/entities/Loan" }, "description": "Employee loans and salary advances" },
     "/loan_repayments/{repaymentId}": { "schema": { "$ref": "#/entities/LoanRepayment" }, "description": "Immutable idempotent loan repayment ledger" },
     "/payroll_adjustments/{adjustmentId}": { "schema": { "$ref": "#/entities/PayrollAdjustment" }, "description": "Allowances, bonuses, loans, deductions, repayments" },

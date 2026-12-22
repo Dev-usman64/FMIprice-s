@@ -81,3 +81,58 @@ export function sanitizeErrorMessage(err: unknown, fallback: string): string {
   return raw.slice(0, 220) || fallback;
 }
 
+export const GENERIC_INVALID_CREDENTIALS = 'Invalid credentials';
+
+export function normalizeUsername(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+export function isValidUsername(username: string): boolean {
+  return /^[a-z0-9_]{3,32}$/.test(normalizeUsername(username));
+}
+
+/**
+ * Normalizes phone numbers to canonical E.164 format.
+ * Supports Pakistani local formats (e.g., 0300-1234567 -> +923001234567, 923001234567 -> +923001234567)
+ * as well as international E.164 inputs (+XXXXXXXXXXX).
+ */
+export function normalizePhoneE164(raw: string): string | null {
+  const cleaned = raw.trim().replace(/[\s\-().]/g, '');
+  if (!cleaned) return null;
+
+  let candidate = cleaned;
+  if (candidate.startsWith('00')) {
+    candidate = `+${candidate.slice(2)}`;
+  } else if (/^03\d{9}$/.test(candidate)) {
+    candidate = `+92${candidate.slice(1)}`;
+  } else if (/^923\d{9}$/.test(candidate)) {
+    candidate = `+${candidate}`;
+  } else if (/^3\d{9}$/.test(candidate)) {
+    candidate = `+92${candidate}`;
+  } else if (!candidate.startsWith('+') && /^\d{10,15}$/.test(candidate)) {
+    candidate = `+${candidate}`;
+  }
+
+  return /^\+[1-9]\d{9,14}$/.test(candidate) ? candidate : null;
+}
+
+/**
+ * Builds a Firestore-safe document ID matching ^[a-zA-Z0-9_\-]+$ for auth_identifiers.
+ * Separates namespaces so a numeric username can never collide with a phone number.
+ */
+export function identifierDocId(
+  type: 'username' | 'phone',
+  normalized: string,
+): string {
+  if (type === 'username') {
+    const clean = normalizeUsername(normalized).replace(/[^a-z0-9_]/g, '');
+    return `user_${clean}`.slice(0, 120);
+  }
+  const digits = normalized.replace(/[^0-9]/g, '');
+  return `phone_${digits}`.slice(0, 120);
+}
+
+export function looksLikePhone(raw: string): boolean {
+  const stripped = raw.trim().replace(/[\s\-().]/g, '');
+  return /^\+?\d{7,16}$/.test(stripped);
+}

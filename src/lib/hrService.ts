@@ -3,6 +3,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   limit,
   orderBy,
   query,
@@ -14,16 +15,38 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  auth,
+  db,
+  deleteAuthUser,
+  handleFirestoreError,
+  OperationType,
+  sendVerificationEmail,
+  signInWithEmailPassword,
+  signUpWithEmailPassword,
+  updateAuthDisplayName,
+} from './firebase';
 import {
   ALLOWED_DOCUMENT_MIME_TYPES,
   createIdempotencyKey,
   emailInviteKey,
+  GENERIC_INVALID_CREDENTIALS,
+  identifierDocId,
   isSafeHttpUrl,
+  looksLikePhone,
   makeSafeDocId,
   MAX_DOCUMENT_BYTES,
+  normalizePhoneE164,
+  normalizeUsername,
 } from './security';
-import { normalizeStaffRole } from './rbac';
+import {
+  DEFAULT_SYSTEM_ROLES,
+  deriveRolePermissions,
+  getRolePermissions,
+  hasAnyDashboardPermission,
+  normalizeStaffRole,
+  type RolePermissions,
+} from './rbac';
 import {
   buildShiftIsoPair,
   calculateFnfSettlement,
@@ -40,6 +63,8 @@ import {
 } from './pkt';
 import type {
   AlertDismissal,
+  AppUser,
+  AppUserStatus,
   AttendanceBreak,
   AttendanceCorrectionRequest,
   AttendanceLog,
@@ -54,6 +79,8 @@ import type {
   EmployeeInvite,
   EmployeeSalaryHistory,
   EmployeeSelfProfile,
+  EmployeeStats,
+  EmployeeTask,
   EmploymentStatus,
   FnfSettlement,
   FnfStatus,
@@ -66,6 +93,9 @@ import type {
   Loan,
   LoanRepayment,
   LoanStatus,
+  NotificationCategory,
+  NotificationRead,
+  NotificationTargetScope,
   OvertimeStatus,
   PaymentMethod,
   PayrollAdjustment,
@@ -73,13 +103,20 @@ import type {
   PayrollLock,
   PayrollPayout,
   PayrollRun,
+  PermissionKey,
   PortalFlags,
+  PortalLeaveCategory,
+  PortalLeaveRecord,
+  RoleDefinition,
   ShiftAssignment,
   StaffRole,
   StatutoryCalcMode,
   StatutoryCode,
   StatutoryDeductionRule,
+  TaskPriority,
+  TaskStatus,
   UserProfile,
+  WorkspaceNotification,
 } from '../types/hr';
 import type { ParsedAttendanceRow, ParsedEmployeeRow } from './csv';
 
@@ -148,23 +185,103 @@ export async function writeAuditLog(
 }
 
 export type ResolvedSession =
-  | { kind: 'admin'; role: StaffRole }
-  | { kind: 'employee'; selfProfile: EmployeeSelfProfile }
+  | {
+      kind: 'admin';
+      role: StaffRole;
+      roleId: string;
+      permissions: RolePermissions;
+      appUser?: AppUser;
+    }
+  | { kind: 'employee'; selfProfile: EmployeeSelfProfile; appUser?: AppUser }
+  | { kind: 'pending'; appUser: AppUser; emailVerified: boolean }
+  | { kind: 'suspended'; appUser: AppUser }
+  | { kind: 'unlinked_employee'; appUser: AppUser; emailVerified: boolean }
   | null;
+
+async function resolvePermissionsForRoleId(roleId: string): Promise<RolePermissions> {
+  const isSuper = roleId === 'super_admin' || roleId === 'admin';
+  if (isSuper) return getRolePermissions('super_admin');
+  try {
+    const roleSnap = await getDoc(doc(db, 'roles', roleId));
+    if (roleSnap.exists()) {
+      const data = roleSnap.data() as Partial<RoleDefinition>;
+      return deriveRolePermissions(Array.isArray(data.permissions) ? data.permissions : [], false);
+    }
+  } catch {
+    // Fall back to default built-in definition if roles doc isn't seeded yet
+  }
+  const fallback = DEFAULT_SYSTEM_ROLES.find((r) => r.id === roleId);
+  if (fallback) {
+    return deriveRolePermissions(fallback.permissions, false);
+  }
+  return deriveRolePermissions([], false);
+}
 
 export async function resolveUserSession(): Promise<ResolvedSession> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || !user.email) return null;
+  if (!user || !user.email) return null;
 
   const email = user.email.trim().toLowerCase();
 
-  // 1. Check Admin / HR / Accountant profile first
+  // 1. Check new dynamic RBAC user record (handles pending_approval, suspended, and custom roles)
+  let appUser: AppUser | undefined;
+  try {
+    const appUserSnap = await getDoc(doc(db, 'users', user.uid));
+    if (appUserSnap.exists()) {
+      appUser = { uid: user.uid, ...(appUserSnap.data() as Omit<AppUser, 'uid'>) };
+      if (appUser.status === 'suspended') {
+        return { kind: 'suspended', appUser };
+      }
+      if (appUser.status === 'pending_approval') {
+        // Never allow pending accounts into admin/HR/employee workspaces unless bootstrap owner
+        if (!(email === 'musmandev34@gmail.com' && user.emailVerified)) {
+          return { kind: 'pending', appUser, emailVerified: user.emailVerified };
+        }
+      }
+      if (appUser.status === 'active') {
+        const dynamicPerms = await resolvePermissionsForRoleId(appUser.roleId);
+        if (
+          appUser.roleId === 'super_admin' ||
+          appUser.roleId === 'admin' ||
+          hasAnyDashboardPermission(dynamicPerms)
+        ) {
+          return {
+            kind: 'admin',
+            role: normalizeStaffRole(appUser.roleId),
+            roleId: appUser.roleId,
+            permissions: dynamicPerms,
+            appUser,
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore permission/read issue and fall through to legacy admin/employee resolution
+  }
+
+  // Remaining legacy resolution requires verified email
+  if (!user.emailVerified) {
+    if (appUser) {
+      return { kind: 'pending', appUser, emailVerified: false };
+    }
+    return null;
+  }
+
+  // 2. Check legacy Admin / HR / Accountant profile (preserves existing Google Sign-In admins)
   try {
     const profileRef = doc(db, 'profiles', user.uid);
     const snap = await getDoc(profileRef);
     if (snap.exists()) {
       const data = snap.data();
-      return { kind: 'admin', role: normalizeStaffRole(data.role) };
+      const legacyRole = normalizeStaffRole(data.role);
+      const perms = await resolvePermissionsForRoleId(legacyRole);
+      return {
+        kind: 'admin',
+        role: legacyRole,
+        roleId: legacyRole,
+        permissions: perms,
+        appUser,
+      };
     }
     if (email === 'musmandev34@gmail.com') {
       await setDoc(profileRef, {
@@ -175,20 +292,26 @@ export async function resolveUserSession(): Promise<ResolvedSession> {
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      return { kind: 'admin', role: 'super_admin' };
+      return {
+        kind: 'admin',
+        role: 'super_admin',
+        roleId: 'super_admin',
+        permissions: getRolePermissions('super_admin'),
+        appUser,
+      };
     }
   } catch {
     // Non-admin users may not have access to admin profiles; fall through to employee check
   }
 
-  // 2. Check existing Employee Self Profile (/me)
+  // 3. Check existing Employee Self Profile (/me)
   try {
     const selfRef = doc(db, 'employee_self_profiles', user.uid);
     const selfSnap = await getDoc(selfRef);
     if (selfSnap.exists()) {
       const profile = selfSnap.data() as EmployeeSelfProfile;
       if (profile.status === 'active') {
-        return { kind: 'employee', selfProfile: profile };
+        return { kind: 'employee', selfProfile: profile, appUser };
       }
       return null;
     }
@@ -196,43 +319,50 @@ export async function resolveUserSession(): Promise<ResolvedSession> {
     // Ignore and attempt invite bind
   }
 
-  // 3. First-time Employee login: match verified email against Admin-provisioned invite
+  // 4. First-time Employee login: match verified email against Admin-provisioned invite
   try {
     const inviteKey = await emailInviteKey(email);
     const inviteSnap = await getDoc(doc(db, 'employee_invites', inviteKey));
-    if (!inviteSnap.exists()) return null;
-    const invite = inviteSnap.data() as EmployeeInvite;
-    if (invite.status !== 'active') return null;
-
-    const selfPayload = {
-      uid: user.uid,
-      inviteKey,
-      employeeId: invite.employeeId,
-      code: invite.code,
-      email: user.email,
-      fullName: invite.fullName,
-      role: invite.role,
-      photoUrl: invite.photoUrl || user.photoURL || '',
-      currentShiftLabel: invite.currentShiftLabel,
-      standardStartTime: invite.standardStartTime,
-      dailyShiftHours: invite.dailyShiftHours,
-      status: invite.status,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    await setDoc(doc(db, 'employee_self_profiles', user.uid), selfPayload);
-    return {
-      kind: 'employee',
-      selfProfile: {
-        ...selfPayload,
-        createdAt: undefined,
-        updatedAt: undefined,
-      },
-    };
+    if (inviteSnap.exists()) {
+      const invite = inviteSnap.data() as EmployeeInvite;
+      if (invite.status === 'active') {
+        const selfPayload = {
+          uid: user.uid,
+          inviteKey,
+          employeeId: invite.employeeId,
+          code: invite.code,
+          email: user.email,
+          fullName: invite.fullName,
+          role: invite.role,
+          photoUrl: invite.photoUrl || user.photoURL || '',
+          currentShiftLabel: invite.currentShiftLabel,
+          standardStartTime: invite.standardStartTime,
+          dailyShiftHours: invite.dailyShiftHours,
+          status: invite.status,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        await setDoc(doc(db, 'employee_self_profiles', user.uid), selfPayload);
+        return {
+          kind: 'employee',
+          selfProfile: {
+            ...selfPayload,
+            createdAt: undefined,
+            updatedAt: undefined,
+          },
+          appUser,
+        };
+      }
+    }
   } catch (error) {
     console.warn('Employee invite resolution note:', error);
-    return null;
   }
+
+  if (appUser && appUser.status === 'active') {
+    return { kind: 'unlinked_employee', appUser, emailVerified: user.emailVerified };
+  }
+
+  return null;
 }
 
 export async function fetchWorkspaceSettings(): Promise<CompanySettings> {
@@ -596,6 +726,43 @@ export async function employeePortalPunch(params: {
       updatedAt: serverTimestamp(),
       updatedBy: actor.uid,
     });
+
+    // Atomically update pre-aggregated employee_stats/{uid} to keep Spark reads low
+    try {
+      const statsRef = doc(db, 'employee_stats', actor.uid);
+      const statsSnap = await getDoc(statsRef);
+      const period = workDate.slice(0, 7);
+      const workedInc = Math.max(0, Math.round(computed.workedMinutes || 0));
+      const otInc = Math.max(0, Math.round(computed.overtimeMinutes || 0));
+      if (!statsSnap.exists()) {
+        await setDoc(statsRef, {
+          uid: actor.uid,
+          employeeId: selfProfile.employeeId,
+          totalWorkedMinutes: workedInc,
+          totalDaysWorked: 1,
+          currentMonthPeriod: period,
+          currentMonthOvertimeMinutes: otInc,
+          currentMonthWorkedMinutes: workedInc,
+          lastCheckInIso: snapData.checkInIso,
+          lastCheckOutIso: nowIso,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const sameMonth = statsSnap.data().currentMonthPeriod === period;
+        await updateDoc(statsRef, {
+          totalWorkedMinutes: increment(workedInc),
+          totalDaysWorked: increment(1),
+          currentMonthPeriod: period,
+          currentMonthOvertimeMinutes: sameMonth ? increment(otInc) : otInc,
+          currentMonthWorkedMinutes: sameMonth ? increment(workedInc) : workedInc,
+          lastCheckInIso: snapData.checkInIso,
+          lastCheckOutIso: nowIso,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-fatal: UI falls back to summing loaded attendance logs if stats doc cannot be updated
+    }
     return computed;
   };
 
@@ -3513,4 +3680,605 @@ export async function removeAdminRole(uid: string, email: string): Promise<void>
     `Removed staff dashboard access for ${email}`,
   );
 }
+
+// ---------- 8. Multi-Identifier Auth & Dynamic Firestore RBAC ----------
+function mapAuthErrorToUserMessage(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code: unknown }).code)
+      : '';
+  switch (code) {
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+    case 'auth/invalid-email':
+      return GENERIC_INVALID_CREDENTIALS;
+    case 'auth/too-many-requests':
+      return 'Too many failed attempts. Please wait a few minutes and try again.';
+    case 'auth/user-disabled':
+      return 'This account has been disabled. Contact your workspace administrator.';
+    case 'auth/operation-not-allowed':
+      return 'Email/Password sign-in is not enabled yet in Firebase Console.';
+    case 'auth/configuration-not-found':
+      return 'Firebase Authentication is not enabled yet for this project. Enable it in Firebase Console → Authentication.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not authorized for sign-in. Add it under Firebase Console → Authentication → Settings → Authorized domains.';
+    case 'auth/email-already-in-use':
+      return 'An account with this email already exists. Try signing in instead.';
+    case 'auth/weak-password':
+      return 'Password is too weak. Use at least 8 characters with mixed case and numbers.';
+    case 'auth/network-request-failed':
+      return 'Network error. Please check your internet connection and try again.';
+    default:
+      return GENERIC_INVALID_CREDENTIALS;
+  }
+}
+
+export async function resolveIdentifierToEmail(rawIdentifier: string): Promise<string> {
+  const trimmed = rawIdentifier.trim();
+  if (!trimmed) throw new Error(GENERIC_INVALID_CREDENTIALS);
+  if (trimmed.includes('@')) {
+    return trimmed.toLowerCase();
+  }
+
+  let docKey: string;
+  if (looksLikePhone(trimmed)) {
+    const normalizedPhone = normalizePhoneE164(trimmed);
+    if (!normalizedPhone) throw new Error(GENERIC_INVALID_CREDENTIALS);
+    docKey = identifierDocId('phone', normalizedPhone);
+  } else {
+    const username = normalizeUsername(trimmed);
+    if (!/^[a-z0-9_]{3,32}$/.test(username)) {
+      throw new Error(GENERIC_INVALID_CREDENTIALS);
+    }
+    docKey = identifierDocId('username', username);
+  }
+
+  try {
+    const snap = await getDoc(doc(db, 'auth_identifiers', docKey));
+    if (!snap.exists()) {
+      throw new Error(GENERIC_INVALID_CREDENTIALS);
+    }
+    const data = snap.data();
+    if (typeof data?.email !== 'string' || !data.email.includes('@')) {
+      throw new Error(GENERIC_INVALID_CREDENTIALS);
+    }
+    return data.email.trim().toLowerCase();
+  } catch {
+    throw new Error(GENERIC_INVALID_CREDENTIALS);
+  }
+}
+
+export async function signInWithIdentifier(
+  rawIdentifier: string,
+  password: string,
+): Promise<void> {
+  const email = await resolveIdentifierToEmail(rawIdentifier);
+  try {
+    await signInWithEmailPassword(email, password);
+  } catch (err) {
+    throw new Error(mapAuthErrorToUserMessage(err));
+  }
+}
+
+export async function signUpWithEmailAndProfile(params: {
+  fullName: string;
+  username: string;
+  phone: string;
+  email: string;
+  password: string;
+}): Promise<void> {
+  const fullName = params.fullName.trim();
+  const username = normalizeUsername(params.username);
+  const phone = normalizePhoneE164(params.phone);
+  const email = params.email.trim().toLowerCase();
+
+  if (!phone) {
+    throw new Error('Enter a valid phone number (e.g. 03001234567 or +923001234567).');
+  }
+  const userKey = identifierDocId('username', username);
+  const phoneKey = identifierDocId('phone', phone);
+
+  // Pre-check uniqueness before creating the Auth user
+  try {
+    const [existingUserId, existingPhoneId] = await Promise.all([
+      getDoc(doc(db, 'auth_identifiers', userKey)),
+      getDoc(doc(db, 'auth_identifiers', phoneKey)),
+    ]);
+    if (existingUserId.exists()) {
+      throw new Error('This username is already taken. Please choose another.');
+    }
+    if (existingPhoneId.exists()) {
+      throw new Error('This phone number is already registered.');
+    }
+  } catch (err) {
+    if (err instanceof Error && (err.message.includes('already taken') || err.message.includes('already registered'))) {
+      throw err;
+    }
+  }
+
+  let createdUser;
+  try {
+    const cred = await signUpWithEmailPassword(email, params.password);
+    createdUser = cred.user;
+  } catch (err) {
+    throw new Error(mapAuthErrorToUserMessage(err));
+  }
+
+  try {
+    await updateAuthDisplayName(createdUser, fullName);
+  } catch {
+    // Non-fatal
+  }
+
+  // Atomically claim username, phone, and create users/{uid} with locked employee + pending_approval defaults
+  try {
+    await runTransaction(db, async (tx) => {
+      const userIdRef = doc(db, 'auth_identifiers', userKey);
+      const phoneIdRef = doc(db, 'auth_identifiers', phoneKey);
+      const userDocRef = doc(db, 'users', createdUser.uid);
+
+      const [uSnap, pSnap] = await Promise.all([tx.get(userIdRef), tx.get(phoneIdRef)]);
+      if (uSnap.exists()) {
+        throw new Error('This username is already taken. Please choose another.');
+      }
+      if (pSnap.exists()) {
+        throw new Error('This phone number is already registered.');
+      }
+
+      tx.set(userIdRef, {
+        type: 'username',
+        identifier: username,
+        email,
+        uid: createdUser.uid,
+        createdAt: serverTimestamp(),
+      });
+      tx.set(phoneIdRef, {
+        type: 'phone',
+        identifier: phone,
+        email,
+        uid: createdUser.uid,
+        createdAt: serverTimestamp(),
+      });
+      tx.set(userDocRef, {
+        uid: createdUser.uid,
+        fullName,
+        username,
+        phone,
+        email,
+        roleId: 'employee',
+        departmentId: '',
+        teamId: '',
+        status: 'pending_approval',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    });
+  } catch (txErr) {
+    // Roll back Auth user so the account isn't orphaned on uniqueness race collision
+    try {
+      await deleteAuthUser(createdUser);
+    } catch {
+      // Ignore rollback error
+    }
+    if (txErr instanceof Error && (txErr.message.includes('already taken') || txErr.message.includes('already registered'))) {
+      throw txErr;
+    }
+    throw new Error('Unable to complete registration. Please check your details and try again.');
+  }
+
+  try {
+    await sendVerificationEmail(createdUser);
+  } catch {
+    // Verification email failure shouldn't block registration; user can resend from Pending screen
+  }
+}
+
+export async function fetchRoles(): Promise<RoleDefinition[]> {
+  try {
+    const q = query(collection(db, 'roles'), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data() as Omit<RoleDefinition, 'id'>;
+      return {
+        id: d.id,
+        name: data.name || d.id,
+        description: data.description || '',
+        permissions: Array.isArray(data.permissions) ? data.permissions : [],
+        isSystem: Boolean(data.isSystem),
+        createdAt: data.createdAt,
+        updatedAt: data.updatedAt,
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'roles');
+  }
+}
+
+export async function seedDefaultRoles(): Promise<void> {
+  const batch = writeBatch(db);
+  for (const r of DEFAULT_SYSTEM_ROLES) {
+    const ref = doc(db, 'roles', r.id);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      batch.set(ref, {
+        name: r.name,
+        description: r.description,
+        permissions: r.permissions,
+        isSystem: r.isSystem,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+  await batch.commit();
+  await writeAuditLog(
+    'roles.seeded',
+    'role',
+    'defaults',
+    `Initialized default system RBAC roles (${DEFAULT_SYSTEM_ROLES.length} roles)`,
+  );
+}
+
+export async function saveRole(params: {
+  id: string;
+  name: string;
+  description: string;
+  permissions: PermissionKey[];
+}): Promise<void> {
+  const roleId = params.id.trim().toLowerCase();
+  const ref = doc(db, 'roles', roleId);
+  const existing = await getDoc(ref);
+  if (existing.exists()) {
+    await updateDoc(ref, {
+      name: params.name.trim(),
+      description: params.description.trim(),
+      permissions: Array.from(new Set(params.permissions)),
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    await setDoc(ref, {
+      name: params.name.trim(),
+      description: params.description.trim(),
+      permissions: Array.from(new Set(params.permissions)),
+      isSystem: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  await writeAuditLog(
+    existing.exists() ? 'role.updated' : 'role.created',
+    'role',
+    roleId,
+    `${existing.exists() ? 'Updated' : 'Created'} dynamic role "${params.name}" (${params.permissions.length} permissions)`,
+  );
+}
+
+export async function deleteRole(roleId: string, roleName: string): Promise<void> {
+  await deleteDoc(doc(db, 'roles', roleId));
+  await writeAuditLog(
+    'role.deleted',
+    'role',
+    roleId,
+    `Deleted custom role "${roleName}"`,
+  );
+}
+
+export async function fetchAppUsers(): Promise<AppUser[]> {
+  try {
+    const q = query(collection(db, 'users'), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({
+        uid: d.id,
+        ...(d.data() as Omit<AppUser, 'uid'>),
+      }))
+      .sort((a, b) => {
+        if (a.status === 'pending_approval' && b.status !== 'pending_approval') return -1;
+        if (a.status !== 'pending_approval' && b.status === 'pending_approval') return 1;
+        return a.fullName.localeCompare(b.fullName);
+      });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'users');
+  }
+}
+
+export async function approveOrUpdateAppUser(params: {
+  uid: string;
+  roleId: string;
+  status: AppUserStatus;
+  departmentId?: string;
+  teamId?: string;
+  emailForAudit: string;
+}): Promise<void> {
+  const ref = doc(db, 'users', params.uid);
+  await updateDoc(ref, {
+    roleId: params.roleId.trim().toLowerCase(),
+    status: params.status,
+    departmentId: (params.departmentId || '').trim(),
+    teamId: (params.teamId || '').trim(),
+    updatedAt: serverTimestamp(),
+  });
+  await writeAuditLog(
+    'user.approval_updated',
+    'user',
+    params.uid,
+    `Set ${params.emailForAudit} -> status "${params.status}", role "${params.roleId}"${params.teamId ? `, team "${params.teamId}"` : ''}`,
+  );
+}
+
+// ---------- 9. Upgraded Employee Dashboard (/me) Services ----------
+export async function fetchMyEmployeeStats(uid: string): Promise<EmployeeStats | null> {
+  try {
+    const snap = await getDoc(doc(db, 'employee_stats', uid));
+    if (!snap.exists()) return null;
+    return {
+      uid: snap.id,
+      ...(snap.data() as Omit<EmployeeStats, 'uid'>),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchMyPortalLeaves(uid: string): Promise<PortalLeaveRecord[]> {
+  try {
+    const q = query(
+      collection(db, 'leaves'),
+      where('uid', '==', uid),
+      limit(100),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<PortalLeaveRecord, 'id'>) }))
+      .sort((a, b) => b.startDate.localeCompare(a.startDate));
+  } catch {
+    return [];
+  }
+}
+
+export async function submitPortalLeave(params: {
+  selfProfile: EmployeeSelfProfile;
+  leaveType: PortalLeaveCategory;
+  startDate: string;
+  endDate: string;
+  reason: string;
+}): Promise<void> {
+  const actor = currentActor();
+  const totalDays = calculateLeaveDayCount(params.startDate, params.endDate, false);
+  if (totalDays <= 0) {
+    throw new Error('Select a valid date range.');
+  }
+  const id = makeSafeDocId('lv');
+  await setDoc(doc(db, 'leaves', id), {
+    uid: actor.uid,
+    employeeId: params.selfProfile.employeeId,
+    employeeCode: params.selfProfile.code,
+    employeeName: params.selfProfile.fullName,
+    teamId: params.selfProfile.teamId || '',
+    leaveType: params.leaveType,
+    startDate: params.startDate,
+    endDate: params.endDate,
+    totalDays,
+    reason: params.reason.trim().slice(0, 500),
+    status: 'pending',
+    reviewerUid: '',
+    reviewerName: '',
+    reviewerRemarks: '',
+    reviewedAt: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function cancelMyPortalLeave(leave: PortalLeaveRecord): Promise<void> {
+  if (leave.status !== 'pending') {
+    throw new Error('Only pending leave requests can be cancelled.');
+  }
+  await updateDoc(doc(db, 'leaves', leave.id), {
+    status: 'cancelled',
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function reviewPortalLeave(params: {
+  leaveId: string;
+  status: 'approved' | 'rejected';
+  reviewerRemarks: string;
+}): Promise<void> {
+  const actor = currentActor();
+  await updateDoc(doc(db, 'leaves', params.leaveId), {
+    status: params.status,
+    reviewerUid: actor.uid,
+    reviewerName: actor.displayName,
+    reviewerRemarks: params.reviewerRemarks.trim().slice(0, 400),
+    reviewedAt: new Date().toISOString(),
+    updatedAt: serverTimestamp(),
+  });
+  await writeAuditLog(
+    `leave.${params.status}`,
+    'leave',
+    params.leaveId,
+    `Marked leave ${params.status}: ${params.reviewerRemarks.slice(0, 120)}`,
+  );
+}
+
+export async function fetchMyTasks(uid: string): Promise<EmployeeTask[]> {
+  try {
+    const q = query(
+      collection(db, 'tasks'),
+      where('assigneeUid', '==', uid),
+      limit(100),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<EmployeeTask, 'id'>) }))
+      .sort((a, b) => (a.dueDate || '9999-99-99').localeCompare(b.dueDate || '9999-99-99'));
+  } catch {
+    return [];
+  }
+}
+
+export async function updateMyTaskStatus(
+  taskId: string,
+  status: TaskStatus,
+): Promise<void> {
+  await updateDoc(doc(db, 'tasks', taskId), {
+    status,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function createEmployeeTask(params: {
+  title: string;
+  description: string;
+  assigneeUid: string;
+  assigneeName?: string;
+  teamId?: string;
+  assignedByRole: string;
+  priority: TaskPriority;
+  dueDate: string;
+}): Promise<void> {
+  const actor = currentActor();
+  const id = makeSafeDocId('tsk');
+  await setDoc(doc(db, 'tasks', id), {
+    title: params.title.trim(),
+    description: params.description.trim(),
+    assigneeUid: params.assigneeUid.trim(),
+    assigneeName: (params.assigneeName || '').trim(),
+    teamId: (params.teamId || '').trim(),
+    assignedByUid: actor.uid,
+    assignedByName: actor.displayName,
+    assignedByRole: params.assignedByRole,
+    priority: params.priority,
+    dueDate: params.dueDate,
+    status: 'todo',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  await writeAuditLog(
+    'task.created',
+    'task',
+    id,
+    `Assigned task "${params.title}" to ${params.assigneeName || params.assigneeUid}`,
+  );
+}
+
+export async function fetchMyNotifications(
+  uid: string,
+  teamId?: string,
+): Promise<WorkspaceNotification[]> {
+  const queries = [
+    query(collection(db, 'notifications'), where('targetScope', '==', 'all'), limit(50)),
+    query(collection(db, 'notifications'), where('targetUid', '==', uid), limit(50)),
+  ];
+  if (teamId && teamId.trim()) {
+    queries.push(
+      query(
+        collection(db, 'notifications'),
+        where('targetScope', '==', 'team'),
+        where('targetTeamId', '==', teamId.trim()),
+        limit(50),
+      ),
+    );
+  }
+  const map = new Map<string, WorkspaceNotification>();
+  const results = await Promise.all(
+    queries.map((q) => getDocs(q).catch(() => null)),
+  );
+  for (const snap of results) {
+    if (!snap) continue;
+    for (const d of snap.docs) {
+      map.set(d.id, { id: d.id, ...(d.data() as Omit<WorkspaceNotification, 'id'>) });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => {
+    const aMs = a.createdAt?.toMillis?.() ?? 0;
+    const bMs = b.createdAt?.toMillis?.() ?? 0;
+    return bMs - aMs;
+  });
+}
+
+export async function fetchMyNotificationReads(uid: string): Promise<Set<string>> {
+  try {
+    const q = query(
+      collection(db, 'notification_reads'),
+      where('uid', '==', uid),
+      limit(200),
+    );
+    const snap = await getDocs(q);
+    const ids = new Set<string>();
+    for (const d of snap.docs) {
+      const data = d.data() as Partial<NotificationRead>;
+      if (data.notifId) ids.add(data.notifId);
+    }
+    return ids;
+  } catch {
+    return new Set<string>();
+  }
+}
+
+export async function markNotificationRead(notifId: string): Promise<void> {
+  const actor = currentActor();
+  const id = makeSafeDocId('nrd', `${actor.uid}_${notifId}`);
+  await setDoc(doc(db, 'notification_reads', id), {
+    uid: actor.uid,
+    notifId,
+    readAt: serverTimestamp(),
+  });
+}
+
+export async function markAllNotificationsRead(notifIds: string[]): Promise<void> {
+  if (notifIds.length === 0) return;
+  const actor = currentActor();
+  const batch = writeBatch(db);
+  for (const notifId of notifIds.slice(0, 50)) {
+    const id = makeSafeDocId('nrd', `${actor.uid}_${notifId}`);
+    batch.set(doc(db, 'notification_reads', id), {
+      uid: actor.uid,
+      notifId,
+      readAt: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+}
+
+export async function createWorkspaceNotification(params: {
+  category: NotificationCategory;
+  title: string;
+  message: string;
+  targetScope: NotificationTargetScope;
+  targetTeamId?: string;
+  targetUid?: string;
+  department?: string;
+  meetingDate?: string;
+  meetingTime?: string;
+  meetingLinkOrLocation?: string;
+}): Promise<void> {
+  const actor = currentActor();
+  const id = makeSafeDocId('ntf');
+  await setDoc(doc(db, 'notifications', id), {
+    category: params.category,
+    title: params.title.trim(),
+    message: params.message.trim(),
+    targetScope: params.targetScope,
+    targetTeamId: (params.targetTeamId || '').trim(),
+    targetUid: (params.targetUid || '').trim(),
+    senderName: actor.displayName,
+    department: (params.department || '').trim(),
+    meetingDate: params.meetingDate || '',
+    meetingTime: (params.meetingTime || '').trim(),
+    meetingLinkOrLocation: (params.meetingLinkOrLocation || '').trim(),
+    createdAt: serverTimestamp(),
+    createdBy: actor.uid,
+  });
+  await writeAuditLog(
+    'notification.created',
+    'notification',
+    id,
+    `Sent ${params.category} notification "${params.title}" to ${params.targetScope}`,
+  );
+}
+
+
 

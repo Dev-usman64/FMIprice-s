@@ -2,6 +2,56 @@ import type { Timestamp } from 'firebase/firestore';
 
 export type StaffRole = 'super_admin' | 'hr' | 'accountant';
 export type UserRole = StaffRole | 'admin' | 'employee';
+export type AppUserStatus = 'pending_approval' | 'active' | 'suspended';
+
+export type PermissionKey =
+  | 'employees.read'
+  | 'employees.write'
+  | 'attendance.read_all'
+  | 'attendance.read_team'
+  | 'attendance.write'
+  | 'payroll.read'
+  | 'payroll.run'
+  | 'payroll.lock'
+  | 'loans.manage'
+  | 'performance.read_team'
+  | 'performance.write'
+  | 'roles.manage'
+  | 'users.approve';
+
+export interface RoleDefinition {
+  id: string;
+  name: string;
+  description: string;
+  permissions: PermissionKey[];
+  isSystem: boolean;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface AppUser {
+  uid: string;
+  fullName: string;
+  username: string;
+  phone: string;
+  email: string;
+  roleId: string;
+  departmentId?: string;
+  teamId?: string;
+  status: AppUserStatus;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface AuthIdentifier {
+  id: string;
+  type: 'username' | 'phone';
+  identifier: string;
+  email: string;
+  uid: string;
+  createdAt?: Timestamp;
+}
+
 export type EmploymentStatus = 'active' | 'notice_period' | 'resigned' | 'terminated';
 export type BreakPolicyMode = 'none' | 'fixed_deduction' | 'punch_tracked';
 export type BreakType = 'lunch' | 'tea' | 'prayer' | 'other';
@@ -93,6 +143,11 @@ export interface EmployeeSelfProfile {
   email: string;
   fullName: string;
   role: string;
+  department?: string;
+  departmentId?: string;
+  teamId?: string;
+  phone?: string;
+  joinDate?: string;
   photoUrl?: string;
   currentShiftLabel: string;
   standardStartTime: string;
@@ -100,6 +155,90 @@ export interface EmployeeSelfProfile {
   status: EmployeeStatus;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+}
+
+export interface EmployeeStats {
+  uid: string;
+  employeeId?: string;
+  totalWorkedMinutes: number;
+  totalDaysWorked: number;
+  currentMonthPeriod: string;
+  currentMonthOvertimeMinutes: number;
+  currentMonthWorkedMinutes: number;
+  lastCheckInIso?: string;
+  lastCheckOutIso?: string;
+  updatedAt?: Timestamp;
+}
+
+export type PortalLeaveCategory = 'casual' | 'sick' | 'annual' | 'unpaid' | 'emergency' | 'other';
+export type PortalLeaveStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
+
+export interface PortalLeaveRecord {
+  id: string;
+  uid: string;
+  employeeId?: string;
+  employeeCode?: string;
+  employeeName: string;
+  teamId?: string;
+  leaveType: PortalLeaveCategory;
+  startDate: string;
+  endDate: string;
+  totalDays: number;
+  reason: string;
+  status: PortalLeaveStatus;
+  reviewerUid?: string;
+  reviewerName?: string;
+  reviewerRemarks?: string;
+  reviewedAt?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
+export type TaskStatus = 'todo' | 'in_progress' | 'completed';
+
+export interface EmployeeTask {
+  id: string;
+  title: string;
+  description: string;
+  assigneeUid: string;
+  assigneeName?: string;
+  teamId?: string;
+  assignedByUid: string;
+  assignedByName: string;
+  assignedByRole: string;
+  priority: TaskPriority;
+  dueDate: string;
+  status: TaskStatus;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export type NotificationCategory = 'admin' | 'hr' | 'payroll' | 'finance' | 'meeting';
+export type NotificationTargetScope = 'all' | 'team' | 'user';
+
+export interface WorkspaceNotification {
+  id: string;
+  category: NotificationCategory;
+  title: string;
+  message: string;
+  targetScope: NotificationTargetScope;
+  targetTeamId?: string;
+  targetUid?: string;
+  senderName: string;
+  department?: string;
+  meetingDate?: string;
+  meetingTime?: string;
+  meetingLinkOrLocation?: string;
+  createdAt?: Timestamp;
+  createdBy: string;
+}
+
+export interface NotificationRead {
+  id: string;
+  uid: string;
+  notifId: string;
+  readAt?: Timestamp;
 }
 
 export interface EmployeeInvite {
@@ -153,6 +292,8 @@ export interface Employee {
   fullName: string;
   role: string;
   department?: string;
+  departmentId?: string;
+  teamId?: string;
   phone?: string;
   email?: string;
   photoUrl?: string;
@@ -231,6 +372,7 @@ export interface AttendanceLog {
   employeeId: string;
   employeeCode: string;
   employeeName: string;
+  teamId?: string;
   workDate: string;
   checkInIso: string;
   checkOutIso: string;

@@ -17,7 +17,18 @@ import {
   detectMissingCheckout,
   getDaysInMonth,
 } from './pkt';
-import { getRolePermissions } from './rbac';
+import {
+  canAccessRouteWithPermissions,
+  deriveRolePermissions,
+  getRolePermissions,
+  hasAnyDashboardPermission,
+} from './rbac';
+import {
+  identifierDocId,
+  looksLikePhone,
+  normalizePhoneE164,
+  normalizeUsername,
+} from './security';
 import type {
   CompanySettings,
   Employee,
@@ -373,4 +384,55 @@ test('multi-admin RBAC matrix enforces strict role separation', () => {
   assert.equal(acc.canManageAttendance, false);
   assert.equal(acc.canLockPayroll, false);
 });
+
+test('username and E.164 phone normalization produce collision-free identifier keys', () => {
+  assert.equal(normalizeUsername('  Ali_Raza  '), 'ali_raza');
+  assert.equal(normalizePhoneE164('0300-1234567'), '+923001234567');
+  assert.equal(normalizePhoneE164('923001234567'), '+923001234567');
+  assert.equal(normalizePhoneE164('+92 300 1234567'), '+923001234567');
+  assert.equal(normalizePhoneE164('3001234567'), '+923001234567');
+  assert.equal(normalizePhoneE164('abc'), null);
+  assert.equal(looksLikePhone('03001234567'), true);
+  assert.equal(looksLikePhone('ali_raza'), false);
+
+  const uKey = identifierDocId('username', 'ali_raza');
+  const pKey = identifierDocId('phone', '+923001234567');
+  assert.equal(uKey, 'user_ali_raza');
+  assert.equal(pKey, 'phone_923001234567');
+  assert.match(uKey, /^[a-zA-Z0-9_-]+$/);
+  assert.match(pKey, /^[a-zA-Z0-9_-]+$/);
+});
+
+test('dynamic RBAC permission derivation enforces team scoping and employee zero-admin access', () => {
+  const teamLead = deriveRolePermissions([
+    'attendance.read_team',
+    'performance.read_team',
+    'performance.write',
+  ]);
+  assert.equal(teamLead.isTeamScoped, true);
+  assert.equal(teamLead.canReadAllAttendance, false);
+  assert.equal(teamLead.canReadTeamAttendance, true);
+  assert.equal(teamLead.canManagePayroll, false);
+  assert.equal(canAccessRouteWithPermissions(teamLead, 'attendance'), true);
+  assert.equal(canAccessRouteWithPermissions(teamLead, 'payroll'), false);
+  assert.equal(canAccessRouteWithPermissions(teamLead, 'settings'), false);
+
+  const emp = deriveRolePermissions([]);
+  assert.equal(hasAnyDashboardPermission(emp), false);
+  assert.equal(canAccessRouteWithPermissions(emp, 'dashboard'), false);
+  assert.equal(canAccessRouteWithPermissions(emp, 'employees'), false);
+
+  const mgmt = deriveRolePermissions([
+    'employees.read',
+    'attendance.read_all',
+    'payroll.read',
+    'performance.read_team',
+  ]);
+  assert.equal(mgmt.isTeamScoped, false);
+  assert.equal(mgmt.canReadPayroll, true);
+  assert.equal(mgmt.canManagePayroll, false);
+  assert.equal(canAccessRouteWithPermissions(mgmt, 'payroll'), true);
+  assert.equal(canAccessRouteWithPermissions(mgmt, 'accounts'), false);
+});
+
 

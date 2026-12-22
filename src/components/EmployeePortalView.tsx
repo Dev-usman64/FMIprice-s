@@ -1,49 +1,59 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Bell,
   CalendarCheck2,
   CheckCircle2,
   Clock,
   FileText,
+  LayoutDashboard,
+  ListTodo,
   Lock,
-  LogIn,
   LogOut,
-  Plus,
-  X,
 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import type {
+  AppUser,
   AttendanceBreak,
   AttendanceCorrectionRequest,
   AttendanceLog,
   BreakType,
   EmployeeSelfProfile,
-  HalfDaySlot,
-  LeaveBalance,
+  EmployeeStats,
+  EmployeeTask,
   LeaveRequest,
-  LeaveType,
   PayrollItem,
   PortalFlags,
+  PortalLeaveCategory,
+  PortalLeaveRecord,
+  TaskStatus,
+  WorkspaceNotification,
 } from '../types/hr';
 import {
   cancelMyLeaveRequest,
+  cancelMyPortalLeave,
   DEFAULT_SETTINGS,
   employeePortalPunch,
   endEmployeeBreak,
-  fetchActiveLeaveTypesForPortal,
   fetchMyAttendanceLogs,
   fetchMyBreaksForDate,
   fetchMyCorrectionRequests,
-  fetchMyLeaveBalances,
+  fetchMyEmployeeStats,
   fetchMyLeaveRequests,
+  fetchMyNotificationReads,
+  fetchMyNotifications,
+  fetchMyPortalLeaves,
   fetchMyPublishedPayslips,
+  fetchMyTasks,
   fetchPortalFlags,
+  markAllNotificationsRead,
+  markNotificationRead,
   startEmployeeBreak,
   submitCorrectionRequest,
-  submitLeaveRequest,
+  submitPortalLeave,
+  updateMyTaskStatus,
 } from '../lib/hrService';
 import { logOut } from '../lib/firebase';
 import {
-  calculateLeaveDayCount,
   formatMinutesAsHours,
   formatPeriodLabel,
   formatPKR,
@@ -53,29 +63,46 @@ import {
   isoToPktHHMM,
   PKT_TIMEZONE,
 } from '../lib/pkt';
-import { leaveRequestSchema } from '../lib/schemas';
-import { btnPrimaryCls, btnSecondaryCls, Field, inputCls } from './UI';
+import { Field, inputCls, btnPrimaryCls } from './UI';
 import { PayslipModal } from './PayslipModal';
+import {
+  DutyTimerBoard,
+  LeavesSection,
+  NotificationsSection,
+  ProfileIdentityHeader,
+  TasksSection,
+} from './portal/EmployeePortalSections';
 
-type PortalTab = 'attendance' | 'leaves' | 'payslips';
+type PortalTab =
+  | 'overview'
+  | 'attendance'
+  | 'leaves'
+  | 'tasks'
+  | 'notifications'
+  | 'payslips';
 
 export function EmployeePortalView({
   selfProfile,
+  appUser = null,
 }: {
   selfProfile: EmployeeSelfProfile;
+  appUser?: AppUser | null;
 }) {
-  const [tab, setTab] = useState<PortalTab>('attendance');
+  const [tab, setTab] = useState<PortalTab>('overview');
   const [clockText, setClockText] = useState('');
   const [dateText, setDateText] = useState('');
   const [logs, setLogs] = useState<AttendanceLog[]>([]);
+  const [stats, setStats] = useState<EmployeeStats | null>(null);
   const [flags, setFlags] = useState<PortalFlags>({
     employeePayslipAccessEnabled: false,
     employeeLeaveRequestEnabled: true,
     updatedBy: '',
   });
-  const [leaveTypes, setLeaveTypes] = useState<LeaveType[]>([]);
-  const [leaveBalances, setLeaveBalances] = useState<LeaveBalance[]>([]);
-  const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
+  const [portalLeaves, setPortalLeaves] = useState<PortalLeaveRecord[]>([]);
+  const [legacyLeaves, setLegacyLeaves] = useState<LeaveRequest[]>([]);
+  const [tasks, setTasks] = useState<EmployeeTask[]>([]);
+  const [notifications, setNotifications] = useState<WorkspaceNotification[]>([]);
+  const [readIds, setReadIds] = useState<Set<string>>(new Set());
   const [payslips, setPayslips] = useState<PayrollItem[]>([]);
   const [selectedPayslip, setSelectedPayslip] = useState<PayrollItem | null>(null);
   const [todayBreaks, setTodayBreaks] = useState<AttendanceBreak[]>([]);
@@ -91,6 +118,7 @@ export function EmployeePortalView({
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<'in' | 'out' | 'leave' | 'break' | 'fix' | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [updatingTaskId, setUpdatingTaskId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -98,45 +126,46 @@ export function EmployeePortalView({
   } | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
 
-  // Leave request form state
-  const [leaveFormOpen, setLeaveFormOpen] = useState(false);
-  const [leaveTypeId, setLeaveTypeId] = useState('');
-  const [startDate, setStartDate] = useState(getTodayPktDate());
-  const [endDate, setEndDate] = useState(getTodayPktDate());
-  const [isHalfDay, setIsHalfDay] = useState(false);
-  const [halfDaySlot, setHalfDaySlot] = useState<HalfDaySlot>('first_half');
-  const [reason, setReason] = useState('');
+  const effectiveTeamId = selfProfile.teamId || appUser?.teamId || '';
+  const authUid = selfProfile.uid || appUser?.uid || '';
 
   const loadPortalData = useCallback(async () => {
     setLoading(true);
     try {
       const todayKey = getTodayPktDate();
-      const [attLogs, portalFlags, myBreaks, myCorrections] = await Promise.all([
+      const [
+        attLogs,
+        portalFlags,
+        myBreaks,
+        myCorrections,
+        myStats,
+        myPortalLeaves,
+        myLegacyLeaves,
+        myTasks,
+        myNotifs,
+        myReadIds,
+      ] = await Promise.all([
         fetchMyAttendanceLogs(selfProfile.employeeId),
         fetchPortalFlags(),
         fetchMyBreaksForDate(selfProfile.employeeId, todayKey),
         fetchMyCorrectionRequests(selfProfile.employeeId),
+        authUid ? fetchMyEmployeeStats(authUid) : Promise.resolve(null),
+        authUid ? fetchMyPortalLeaves(authUid) : Promise.resolve([]),
+        fetchMyLeaveRequests(selfProfile.employeeId),
+        authUid ? fetchMyTasks(authUid) : Promise.resolve([]),
+        authUid ? fetchMyNotifications(authUid, effectiveTeamId) : Promise.resolve([]),
+        authUid ? fetchMyNotificationReads(authUid) : Promise.resolve(new Set<string>()),
       ]);
       setLogs(attLogs);
       setFlags(portalFlags);
       setTodayBreaks(myBreaks);
       setCorrectionRequests(myCorrections);
-
-      if (portalFlags.employeeLeaveRequestEnabled) {
-        const [types, balances, requests] = await Promise.all([
-          fetchActiveLeaveTypesForPortal(),
-          fetchMyLeaveBalances(selfProfile.employeeId),
-          fetchMyLeaveRequests(selfProfile.employeeId),
-        ]);
-        setLeaveTypes(types);
-        setLeaveBalances(balances);
-        setLeaveRequests(requests);
-        setLeaveTypeId((prev) => prev || types[0]?.id || '');
-      } else {
-        setLeaveTypes([]);
-        setLeaveBalances([]);
-        setLeaveRequests([]);
-      }
+      setStats(myStats);
+      setPortalLeaves(myPortalLeaves);
+      setLegacyLeaves(myLegacyLeaves);
+      setTasks(myTasks);
+      setNotifications(myNotifs);
+      setReadIds(myReadIds);
 
       if (portalFlags.employeePayslipAccessEnabled) {
         const slips = await fetchMyPublishedPayslips(selfProfile.employeeId);
@@ -152,7 +181,7 @@ export function EmployeePortalView({
     } finally {
       setLoading(false);
     }
-  }, [selfProfile.employeeId]);
+  }, [selfProfile.employeeId, authUid, effectiveTeamId]);
 
   useEffect(() => {
     loadPortalData();
@@ -195,6 +224,8 @@ export function EmployeePortalView({
   );
   const activeBreak = todayBreaks.find((b) => !b.breakEndAt) || null;
   const breakTrackingEnabled = flags.breakPolicyMode === 'punch_tracked';
+  const unreadCount = notifications.filter((n) => !readIds.has(n.id)).length;
+  const openTaskCount = tasks.filter((t) => t.status !== 'completed').length;
 
   const handleToggleBreak = async () => {
     if (!todayLog?.id) return;
@@ -221,6 +252,32 @@ export function EmployeePortalView({
       setFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'Unable to update break.',
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handlePunch = async (action: 'in' | 'out') => {
+    if (busy !== null) return;
+    setBusy(action);
+    setFeedback(null);
+    try {
+      const res = await employeePortalPunch({ selfProfile, action });
+      if (!res.ok) {
+        setFeedback({ type: 'error', text: res.message });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: res.message,
+          time: res.timestampIso ? formatPktTime(res.timestampIso) : undefined,
+        });
+        await loadPortalData();
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to record attendance right now.',
       });
     } finally {
       setBusy(null);
@@ -259,90 +316,44 @@ export function EmployeePortalView({
     }
   };
 
-  const initials = selfProfile.fullName
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() || '')
-    .join('');
-
-  const handlePunch = async (action: 'in' | 'out') => {
-    setBusy(action);
+  const handleSubmitPortalLeave = async (data: {
+    leaveType: PortalLeaveCategory;
+    startDate: string;
+    endDate: string;
+    reason: string;
+  }) => {
+    setBusy('leave');
     setFeedback(null);
     try {
-      const res = await employeePortalPunch({ selfProfile, action });
-      if (!res.ok) {
-        setFeedback({ type: 'error', text: res.message });
-      } else {
-        setFeedback({
-          type: 'success',
-          text: res.message,
-          time: res.timestampIso ? formatPktTime(res.timestampIso) : undefined,
-        });
-        await loadPortalData();
-      }
-    } catch (err) {
-      setFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to record attendance right now.',
+      await submitPortalLeave({
+        selfProfile,
+        ...data,
       });
+      setFeedback({ type: 'success', text: 'Leave request submitted for review.' });
+      await loadPortalData();
     } finally {
       setBusy(null);
     }
   };
 
-  const handleSubmitLeave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCancelPortalLeave = async (leave: PortalLeaveRecord) => {
+    setCancellingId(leave.id);
     setFeedback(null);
-    const selectedType = leaveTypes.find((t) => t.id === leaveTypeId);
-    if (!selectedType) {
-      setFeedback({ type: 'error', text: 'Select a valid leave type.' });
-      return;
-    }
-    const parsed = leaveRequestSchema.safeParse({
-      employeeId: selfProfile.employeeId,
-      leaveTypeId: selectedType.id,
-      startDate,
-      endDate: isHalfDay ? startDate : endDate,
-      isHalfDay,
-      halfDaySlot: isHalfDay ? halfDaySlot : undefined,
-      reason: reason.trim(),
-    });
-    if (!parsed.success) {
-      setFeedback({
-        type: 'error',
-        text: parsed.error.issues[0]?.message || 'Please check your leave request fields.',
-      });
-      return;
-    }
-    setBusy('leave');
     try {
-      await submitLeaveRequest({
-        employeeId: selfProfile.employeeId,
-        employeeCode: selfProfile.code,
-        employeeName: selfProfile.fullName,
-        leaveType: selectedType,
-        startDate: parsed.data.startDate,
-        endDate: parsed.data.endDate,
-        isHalfDay: parsed.data.isHalfDay,
-        halfDaySlot: parsed.data.halfDaySlot,
-        reason: parsed.data.reason,
-        isAdminAction: false,
-      });
-      setReason('');
-      setLeaveFormOpen(false);
-      setFeedback({ type: 'success', text: 'Leave request submitted for HR review.' });
+      await cancelMyPortalLeave(leave);
+      setFeedback({ type: 'success', text: 'Cancelled pending leave request.' });
       await loadPortalData();
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to submit leave request.',
+        text: err instanceof Error ? err.message : 'Unable to cancel leave request.',
       });
     } finally {
-      setBusy(null);
+      setCancellingId(null);
     }
   };
 
-  const handleCancelLeave = async (req: LeaveRequest) => {
+  const handleCancelLegacyLeave = async (req: LeaveRequest) => {
     setCancellingId(req.id);
     setFeedback(null);
     try {
@@ -359,142 +370,175 @@ export function EmployeePortalView({
     }
   };
 
-  const previewLeaveDays = calculateLeaveDayCount(
-    startDate,
-    isHalfDay ? startDate : endDate,
-    isHalfDay,
-  );
+  const handleUpdateTaskStatus = async (taskId: string, status: TaskStatus) => {
+    setUpdatingTaskId(taskId);
+    setFeedback(null);
+    try {
+      await updateMyTaskStatus(taskId, status);
+      setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, status } : t)));
+      setFeedback({ type: 'success', text: `Task status updated to "${status.replace('_', ' ')}".` });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to update task status.',
+      });
+    } finally {
+      setUpdatingTaskId(null);
+    }
+  };
 
-  const portalSettings = DEFAULT_SETTINGS;
+  const handleMarkRead = async (notifId: string) => {
+    try {
+      await markNotificationRead(notifId);
+      setReadIds((prev) => new Set(prev).add(notifId));
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to mark notification as read.',
+      });
+    }
+  };
 
-  const currentYear = Number(today.slice(0, 4)) || new Date().getFullYear();
-  const currentYearBalances = leaveBalances.filter((b) => b.year === currentYear);
+  const handleMarkAllRead = async (notifIds: string[]) => {
+    try {
+      await markAllNotificationsRead(notifIds);
+      setReadIds((prev) => {
+        const next = new Set(prev);
+        notifIds.forEach((id) => next.add(id));
+        return next;
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to update read receipts.',
+      });
+    }
+  };
+
+  const navTabs: {
+    id: PortalTab;
+    label: string;
+    icon: typeof Clock;
+    badge?: number;
+  }[] = [
+    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'attendance', label: 'Attendance', icon: Clock },
+    { id: 'leaves', label: 'Leaves', icon: CalendarCheck2 },
+    { id: 'tasks', label: 'Tasks', icon: ListTodo, badge: openTaskCount || undefined },
+    {
+      id: 'notifications',
+      label: 'Notifications',
+      icon: Bell,
+      badge: unreadCount || undefined,
+    },
+    { id: 'payslips', label: 'My Payslips', icon: FileText },
+  ];
 
   return (
     <div className="min-h-screen bg-[#F6F7F9] flex flex-col">
       {/* Restricted Employee Portal Top Bar */}
-      <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between gap-4 no-print">
+      <header className="sticky top-0 z-20 bg-white/95 backdrop-blur-sm border-b border-slate-200 px-4 sm:px-6 py-3.5 flex items-center justify-between gap-4 no-print">
         <div className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
           PayLedger HR
         </div>
         <div className="text-xs font-mono text-slate-500 hidden sm:block">
           Employee Portal · /me · PKT (Asia/Karachi)
         </div>
-        <button
-          type="button"
-          onClick={() => logOut()}
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap cursor-pointer"
-        >
-          <LogOut className="w-3.5 h-3.5" />
-          Sign Out
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              setTab('notifications');
+              setFeedback(null);
+            }}
+            className="relative p-1.5 text-slate-500 hover:text-slate-900 rounded-md hover:bg-slate-100 cursor-pointer"
+            aria-label="Open notifications"
+          >
+            <Bell className="w-4 h-4" />
+            {unreadCount > 0 && (
+              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[#0C5E46] text-white text-[10px] font-mono flex items-center justify-center">
+                {unreadCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => logOut()}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sign Out
+          </button>
+        </div>
       </header>
 
-      <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 py-8 space-y-6 no-print">
-        {/* Identity Header */}
+      <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6 no-print">
+        {/* Identity Header & Tabs */}
         <motion.section
           initial={{ opacity: 0, y: 6 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-          className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8"
+          className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-7"
         >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-6">
-            <div className="flex items-center gap-4 min-w-0">
-              {selfProfile.photoUrl && !imgFailed ? (
-                <img
-                  src={selfProfile.photoUrl}
-                  alt={selfProfile.fullName}
-                  referrerPolicy="no-referrer"
-                  onError={() => setImgFailed(true)}
-                  className="w-16 h-16 rounded-full object-cover border border-slate-200 shrink-0"
-                />
-              ) : (
-                <div className="w-16 h-16 rounded-full bg-[#EFF8F4] border border-[#0C5E46]/20 flex items-center justify-center text-lg font-semibold text-[#0C5E46] shrink-0">
-                  {initials || 'EM'}
-                </div>
-              )}
-              <div className="min-w-0">
-                <h1 className="text-xl font-semibold text-slate-900 truncate">
-                  {selfProfile.fullName}
-                </h1>
-                <p className="text-xs text-slate-500 font-mono mt-0.5 truncate">
-                  {selfProfile.code} · {selfProfile.role}
-                </p>
-                <p className="text-xs text-slate-600 mt-1">
-                  {selfProfile.currentShiftLabel} Shift · {selfProfile.standardStartTime} ({selfProfile.dailyShiftHours}h) ·{' '}
-                  <span className="capitalize text-[#0C5E46] font-medium">
-                    {selfProfile.status}
-                  </span>
-                </p>
-              </div>
-            </div>
+          <ProfileIdentityHeader
+            selfProfile={selfProfile}
+            appUser={appUser}
+            imgFailed={imgFailed}
+            onImgError={() => setImgFailed(true)}
+            clockText={clockText}
+            dateText={dateText}
+          />
 
-            <div className="sm:text-right shrink-0">
-              <div className="font-mono text-2xl sm:text-3xl font-semibold text-slate-900 tabular-nums">
-                {clockText}
-              </div>
-              <div className="text-xs text-slate-500 mt-1">{dateText}</div>
-            </div>
-          </div>
-
-          {/* Portal Navigation Tabs */}
-          <div className="mt-6 pt-4 border-t border-slate-100 flex items-center gap-1 overflow-x-auto">
-            <button
-              type="button"
-              onClick={() => {
-                setTab('attendance');
-                setFeedback(null);
-              }}
-              className={`h-9 px-3.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
-                tab === 'attendance'
-                  ? 'bg-[#EFF8F4] text-[#0A4B38]'
-                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <Clock className="w-3.5 h-3.5" />
-              Attendance
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setTab('leaves');
-                setFeedback(null);
-              }}
-              className={`h-9 px-3.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
-                tab === 'leaves'
-                  ? 'bg-[#EFF8F4] text-[#0A4B38]'
-                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <CalendarCheck2 className="w-3.5 h-3.5" />
-              Leave Requests
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setTab('payslips');
-                setFeedback(null);
-              }}
-              className={`h-9 px-3.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
-                tab === 'payslips'
-                  ? 'bg-[#EFF8F4] text-[#0A4B38]'
-                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <FileText className="w-3.5 h-3.5" />
-              My Payslips
-            </button>
-          </div>
+          <nav
+            className="mt-5 pt-4 border-t border-slate-100 flex items-center gap-1 overflow-x-auto"
+            aria-label="Employee portal sections"
+          >
+            {navTabs.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setTab(item.id);
+                    setFeedback(null);
+                  }}
+                  className={`h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#EFF8F4] text-[#0A4B38]'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{item.label}</span>
+                  {item.badge !== undefined && (
+                    <span
+                      className={`ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-mono leading-none ${
+                        active
+                          ? 'bg-[#0C5E46] text-white'
+                          : 'bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
 
           {feedback && (
             <div
-              className={`mt-5 px-4 py-3 rounded-lg text-sm flex items-start gap-2.5 border ${
+              className={`mt-4 px-4 py-3 rounded-lg text-sm flex items-start gap-2.5 border ${
                 feedback.type === 'success'
                   ? 'bg-[#EFF8F4] border-[#0C5E46]/30 text-[#0A4B38]'
                   : 'bg-red-50 border-red-200 text-red-800'
               }`}
             >
-              {feedback.type === 'success' && <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />}
+              {feedback.type === 'success' && (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
               <div>
                 <div className="font-medium">{feedback.text}</div>
                 {feedback.time && (
@@ -506,99 +550,59 @@ export function EmployeePortalView({
             </div>
           )}
 
-          {tab === 'attendance' && (
-            <>
-              <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  disabled={!canCheckIn || busy !== null}
-                  onClick={() => handlePunch('in')}
-                  className="h-14 rounded-xl bg-[#0C5E46] hover:bg-[#0A4B38] disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                >
-                  <LogIn className="w-4 h-4" />
-                  {busy === 'in' ? 'Recording...' : 'Check In'}
-                </button>
-                <button
-                  type="button"
-                  disabled={!canCheckOut || busy !== null}
-                  onClick={() => handlePunch('out')}
-                  className="h-14 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                >
-                  <LogOut className="w-4 h-4" />
-                  {busy === 'out' ? 'Recording...' : 'Check Out'}
-                </button>
-              </div>
-
-              {breakTrackingEnabled && todayLog?.checkInIso && !todayLog?.checkOutIso && (
-                <div className="mt-4 pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={breakType}
-                      disabled={Boolean(activeBreak) || busy !== null}
-                      onChange={(e) => setBreakType(e.target.value as BreakType)}
-                      className="h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg"
-                    >
-                      <option value="lunch">Lunch Break</option>
-                      <option value="tea">Tea Break</option>
-                      <option value="prayer">Prayer Break</option>
-                      <option value="other">Other Break</option>
-                    </select>
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={handleToggleBreak}
-                      className={activeBreak ? btnSecondaryCls : btnPrimaryCls}
-                    >
-                      {busy === 'break'
-                        ? 'Updating...'
-                        : activeBreak
-                        ? `End ${activeBreak.breakType} Break`
-                        : 'Start Break'}
-                    </button>
-                  </div>
-                  <div className="text-xs font-mono text-slate-500">
-                    Today breaks:{' '}
-                    {todayBreaks.reduce((s, b) => s + (b.durationMinutes || 0), 0)}m
-                  </div>
-                </div>
-              )}
-
-              {/* Today's snapshot */}
-              <div className="mt-6 pt-5 border-t border-slate-100 grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
-                <div>
-                  <div className="text-slate-500">Today Check-In</div>
-                  <div className="font-mono font-medium text-slate-900 mt-1 tabular-nums">
-                    {todayLog?.checkInIso ? formatPktTime(todayLog.checkInIso) : '—'}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500">Today Check-Out</div>
-                  <div className="font-mono font-medium text-slate-900 mt-1 tabular-nums">
-                    {todayLog?.checkOutIso ? formatPktTime(todayLog.checkOutIso) : '—'}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500">Worked Today</div>
-                  <div className="font-mono font-medium text-slate-900 mt-1 tabular-nums">
-                    {todayLog ? formatMinutesAsHours(todayLog.workedMinutes) : '0h 00m'}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500">Status</div>
-                  <div className="font-medium text-slate-900 mt-1 capitalize">
-                    {openYesterdayLog
-                      ? 'Overnight Shift Open'
-                      : todayLog
-                      ? todayLog.status.replace('_', ' ')
-                      : 'Not checked in'}
-                  </div>
-                </div>
-              </div>
-            </>
+          {(tab === 'overview' || tab === 'attendance') && (
+            <div className="mt-5 pt-5 border-t border-slate-100">
+              <DutyTimerBoard
+                logs={logs}
+                stats={stats}
+                todayLog={todayLog}
+                openYesterdayLog={openYesterdayLog}
+                canCheckIn={canCheckIn}
+                canCheckOut={canCheckOut}
+                busy={busy}
+                onPunch={handlePunch}
+                breakTrackingEnabled={breakTrackingEnabled}
+                todayBreaks={todayBreaks}
+                activeBreak={activeBreak}
+                breakType={breakType}
+                onBreakTypeChange={setBreakType}
+                onToggleBreak={handleToggleBreak}
+              />
+            </div>
           )}
         </motion.section>
 
-        {/* Attendance History */}
+        {/* Overview shows Leaves, Tasks, and Notifications stacked cleanly */}
+        {tab === 'overview' && (
+          <div className="space-y-6">
+            <LeavesSection
+              logs={logs}
+              portalLeaves={portalLeaves}
+              legacyLeaves={legacyLeaves}
+              loading={loading}
+              submitting={busy === 'leave'}
+              cancellingId={cancellingId}
+              onSubmitPortalLeave={handleSubmitPortalLeave}
+              onCancelPortalLeave={handleCancelPortalLeave}
+              onCancelLegacyLeave={handleCancelLegacyLeave}
+            />
+            <TasksSection
+              tasks={tasks}
+              loading={loading}
+              updatingTaskId={updatingTaskId}
+              onUpdateStatus={handleUpdateTaskStatus}
+            />
+            <NotificationsSection
+              notifications={notifications}
+              readIds={readIds}
+              loading={loading}
+              onMarkRead={handleMarkRead}
+              onMarkAllRead={handleMarkAllRead}
+            />
+          </div>
+        )}
+
+        {/* Attendance History & Request Fix */}
         {tab === 'attendance' && (
           <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-100">
@@ -768,245 +772,39 @@ export function EmployeePortalView({
           </section>
         )}
 
-        {/* Leave Requests Tab */}
         {tab === 'leaves' && (
-          <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-semibold text-slate-900">Leave Requests &amp; Balances</h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Personal {currentYear} leave balances and HR-reviewed requests.
-                </p>
-              </div>
-              {flags.employeeLeaveRequestEnabled && leaveTypes.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setLeaveFormOpen((prev) => !prev)}
-                  className={leaveFormOpen ? btnSecondaryCls : btnPrimaryCls}
-                >
-                  {leaveFormOpen ? <X className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
-                  {leaveFormOpen ? 'Close Form' : 'Request Leave'}
-                </button>
-              )}
-            </div>
-
-            {!flags.employeeLeaveRequestEnabled ? (
-              <div className="p-8 text-center">
-                <Lock className="w-6 h-6 text-slate-400 mx-auto mb-2" />
-                <p className="text-sm font-medium text-slate-800">
-                  Leave requests are currently disabled by HR.
-                </p>
-                <p className="text-xs text-slate-500 mt-1">
-                  Please contact Admin/HR to request time off or update your leave policy access.
-                </p>
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {/* Balances strip */}
-                {currentYearBalances.length > 0 && (
-                  <div className="px-6 py-4 grid grid-cols-2 sm:grid-cols-4 gap-4 bg-slate-50/40">
-                    {currentYearBalances.map((b) => {
-                      const remaining = Math.max(0, b.allocated - b.used);
-                      return (
-                        <div key={b.id}>
-                          <div className="text-[11px] font-mono text-slate-500">
-                            {b.leaveTypeCode}
-                          </div>
-                          <div className="text-sm font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
-                            {remaining}d left
-                          </div>
-                          <div className="text-[11px] text-slate-500">
-                            {b.used} / {b.allocated} used
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Request Form */}
-                {leaveFormOpen && (
-                  <form onSubmit={handleSubmitLeave} className="p-6 space-y-4 bg-slate-50/30">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <Field label="Leave Type">
-                        <select
-                          value={leaveTypeId}
-                          onChange={(e) => setLeaveTypeId(e.target.value)}
-                          className={inputCls}
-                          required
-                        >
-                          {leaveTypes.map((lt) => (
-                            <option key={lt.id} value={lt.id}>
-                              {lt.name} ({lt.isPaid ? 'Paid' : 'Unpaid'})
-                            </option>
-                          ))}
-                        </select>
-                      </Field>
-                      <Field label="Duration">
-                        <label className="h-10 flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={isHalfDay}
-                            onChange={(e) => setIsHalfDay(e.target.checked)}
-                            className="rounded border-slate-300 text-[#0C5E46]"
-                          />
-                          Half-day leave (0.5 day)
-                        </label>
-                      </Field>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <Field label={isHalfDay ? 'Date' : 'Start Date'}>
-                        <input
-                          type="date"
-                          value={startDate}
-                          onChange={(e) => {
-                            setStartDate(e.target.value);
-                            if (isHalfDay || e.target.value > endDate) {
-                              setEndDate(e.target.value);
-                            }
-                          }}
-                          className={inputCls}
-                          required
-                        />
-                      </Field>
-                      {isHalfDay ? (
-                        <Field label="Half-Day Slot">
-                          <select
-                            value={halfDaySlot}
-                            onChange={(e) => setHalfDaySlot(e.target.value as HalfDaySlot)}
-                            className={inputCls}
-                          >
-                            <option value="first_half">First Half</option>
-                            <option value="second_half">Second Half</option>
-                          </select>
-                        </Field>
-                      ) : (
-                        <Field label="End Date">
-                          <input
-                            type="date"
-                            value={endDate}
-                            min={startDate}
-                            onChange={(e) => setEndDate(e.target.value)}
-                            className={inputCls}
-                            required
-                          />
-                        </Field>
-                      )}
-                    </div>
-                    <Field label="Reason">
-                      <input
-                        type="text"
-                        value={reason}
-                        onChange={(e) => setReason(e.target.value)}
-                        placeholder="Short reason for your leave request"
-                        maxLength={400}
-                        className={inputCls}
-                        required
-                      />
-                    </Field>
-                    <div className="flex items-center justify-between gap-3 pt-2">
-                      <span className="text-xs text-slate-500 font-mono tabular-nums">
-                        Requested: {previewLeaveDays} day{previewLeaveDays === 1 ? '' : 's'}
-                      </span>
-                      <button
-                        type="submit"
-                        disabled={busy === 'leave' || previewLeaveDays <= 0}
-                        className={btnPrimaryCls}
-                      >
-                        {busy === 'leave' ? 'Submitting...' : 'Submit Request'}
-                      </button>
-                    </div>
-                  </form>
-                )}
-
-                {/* Requests History */}
-                {loading ? (
-                  <div className="p-6 text-xs text-slate-500">Loading leave requests...</div>
-                ) : leaveTypes.length === 0 ? (
-                  <div className="p-6 text-xs text-slate-500">
-                    HR has not configured leave types yet.
-                  </div>
-                ) : leaveRequests.length === 0 ? (
-                  <div className="p-6 text-xs text-slate-500">
-                    You have not submitted any leave requests yet.
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs">
-                      <thead>
-                        <tr className="bg-slate-50/60 border-b border-slate-100 text-left text-slate-500">
-                          <th className="py-3 px-6 font-medium">Type</th>
-                          <th className="py-3 px-4 font-medium">Dates</th>
-                          <th className="py-3 px-4 font-medium text-right">Days</th>
-                          <th className="py-3 px-4 font-medium">Status</th>
-                          <th className="py-3 px-6 font-medium text-right">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {leaveRequests.map((r) => (
-                          <tr key={r.id}>
-                            <td className="py-3 px-6">
-                              <div className="font-mono font-medium text-slate-900">
-                                {r.leaveTypeCode}
-                              </div>
-                              <div className="text-[11px] text-slate-500">
-                                {r.isPaid ? 'Paid' : 'Unpaid'}
-                              </div>
-                            </td>
-                            <td className="py-3 px-4 font-mono text-slate-700 whitespace-nowrap">
-                              {r.isHalfDay
-                                ? `${r.startDate} (${r.halfDaySlot === 'second_half' ? '2nd half' : '1st half'})`
-                                : `${r.startDate} → ${r.endDate}`}
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">
-                              {r.totalDays}
-                            </td>
-                            <td className="py-3 px-4">
-                              <span
-                                className={`capitalize font-medium ${
-                                  r.status === 'approved'
-                                    ? 'text-[#0C5E46]'
-                                    : r.status === 'rejected'
-                                    ? 'text-red-700'
-                                    : r.status === 'cancelled'
-                                    ? 'text-slate-400'
-                                    : 'text-amber-700'
-                                }`}
-                              >
-                                {r.status}
-                              </span>
-                              {r.unpaidOverflowDays > 0 && (
-                                <div className="text-[11px] text-amber-700">
-                                  {r.unpaidOverflowDays}d unpaid overflow
-                                </div>
-                              )}
-                            </td>
-                            <td className="py-3 px-6 text-right">
-                              {r.status === 'pending' ? (
-                                <button
-                                  type="button"
-                                  disabled={cancellingId === r.id}
-                                  onClick={() => handleCancelLeave(r)}
-                                  className="text-xs text-red-700 hover:underline disabled:opacity-50 cursor-pointer"
-                                >
-                                  {cancellingId === r.id ? 'Cancelling...' : 'Cancel'}
-                                </button>
-                              ) : (
-                                <span className="text-slate-400">—</span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            )}
-          </section>
+          <LeavesSection
+            logs={logs}
+            portalLeaves={portalLeaves}
+            legacyLeaves={legacyLeaves}
+            loading={loading}
+            submitting={busy === 'leave'}
+            cancellingId={cancellingId}
+            onSubmitPortalLeave={handleSubmitPortalLeave}
+            onCancelPortalLeave={handleCancelPortalLeave}
+            onCancelLegacyLeave={handleCancelLegacyLeave}
+          />
         )}
 
-        {/* My Payslips Tab */}
+        {tab === 'tasks' && (
+          <TasksSection
+            tasks={tasks}
+            loading={loading}
+            updatingTaskId={updatingTaskId}
+            onUpdateStatus={handleUpdateTaskStatus}
+          />
+        )}
+
+        {tab === 'notifications' && (
+          <NotificationsSection
+            notifications={notifications}
+            readIds={readIds}
+            loading={loading}
+            onMarkRead={handleMarkRead}
+            onMarkAllRead={handleMarkAllRead}
+          />
+        )}
+
         {tab === 'payslips' && (
           <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-100">
@@ -1074,7 +872,7 @@ export function EmployeePortalView({
 
       <PayslipModal
         item={selectedPayslip}
-        settings={portalSettings}
+        settings={DEFAULT_SETTINGS}
         onClose={() => setSelectedPayslip(null)}
       />
     </div>

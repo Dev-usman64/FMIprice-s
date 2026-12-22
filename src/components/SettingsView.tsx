@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { Save, Trash2 } from 'lucide-react';
 import type {
+  AppUser,
   BreakPolicyMode,
   CompanySettings,
   HalfDayDeductionMode,
   LatePenaltyMode,
   OvertimeFormula,
+  RoleDefinition,
   StaffRole,
   StatutoryCalcMode,
   StatutoryDeductionRule,
@@ -22,12 +24,17 @@ import { roleLabel } from '../lib/rbac';
 import { settingsSchema } from '../lib/schemas';
 import { getTodayPktDate } from '../lib/pkt';
 import { btnPrimaryCls, btnSecondaryCls, Field, inputCls, PageHeader } from './UI';
+import { RolesApprovalsPanel } from './RolesApprovalsPanel';
 
 export function SettingsView({
   settings,
   statutoryRules = [],
   adminProfiles = [],
+  roles = [],
+  appUsers = [],
   canManageRoles = false,
+  canApproveUsers = false,
+  isSuperAdmin = false,
   currentUid = '',
   onRefresh,
   onNotify,
@@ -35,7 +42,11 @@ export function SettingsView({
   settings: CompanySettings;
   statutoryRules?: StatutoryDeductionRule[];
   adminProfiles?: UserProfile[];
+  roles?: RoleDefinition[];
+  appUsers?: AppUser[];
   canManageRoles?: boolean;
+  canApproveUsers?: boolean;
+  isSuperAdmin?: boolean;
   currentUid?: string;
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error', text: string) => void;
@@ -684,6 +695,20 @@ export function SettingsView({
             </div>
           )}
         </div>
+      )}
+
+      {/* Dynamic User Approvals & Custom Roles Builder */}
+      {(canManageRoles || canApproveUsers) && (
+        <RolesApprovalsPanel
+          roles={roles}
+          appUsers={appUsers}
+          canManageRoles={canManageRoles}
+          canApproveUsers={canApproveUsers}
+          isSuperAdmin={isSuperAdmin}
+          currentUid={currentUid}
+          onRefresh={onRefresh}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

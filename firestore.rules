@@ -41,25 +41,99 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.role;
     }
 
-    // super_admin / legacy admin marker / bootstrap owner
+    function isValidIdentifierKey(id) {
+      return id is string &&
+        id.size() >= 5 &&
+        id.size() <= 128 &&
+        id.matches('^(user_[a-z0-9_]{3,32}|phone_[1-9][0-9]{9,14})$');
+    }
+
+    function hasAppUser() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function appUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveAppUser() {
+      return hasAppUser() && appUserData().status == 'active';
+    }
+
+    function myRoleId() {
+      return appUserData().roleId;
+    }
+
+    function myTeamId() {
+      return 'teamId' in appUserData() ? appUserData().teamId : '';
+    }
+
+    function hasRoleDoc(roleId) {
+      return roleId is string &&
+        exists(/databases/$(database)/documents/roles/$(roleId));
+    }
+
+    // super_admin / legacy admin marker / bootstrap owner / active users/{uid} with roleId == 'super_admin'
     function isSuperAdmin() {
       return isBootstrapAdmin() || (
         isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       ) || (
         hasProfile() && profileRole() in ['super_admin', 'admin']
+      ) || (
+        isActiveAppUser() && myRoleId() == 'super_admin'
+      );
+    }
+
+    function hasPermission(perm) {
+      return isSuperAdmin() || (
+        isActiveAppUser() &&
+        hasRoleDoc(myRoleId()) &&
+        perm in get(/databases/$(database)/documents/roles/$(myRoleId())).data.permissions
       );
     }
 
     function isHrOrOwner() {
-      return isSuperAdmin() || (hasProfile() && profileRole() == 'hr');
+      return isSuperAdmin() ||
+        (hasProfile() && profileRole() == 'hr') ||
+        hasPermission('employees.write') ||
+        hasPermission('attendance.write');
     }
 
     function isAccountantOrOwner() {
-      return isSuperAdmin() || (hasProfile() && profileRole() == 'accountant');
+      return isSuperAdmin() ||
+        (hasProfile() && profileRole() == 'accountant') ||
+        hasPermission('payroll.run') ||
+        hasPermission('loans.manage');
     }
 
     function isStaff() {
-      return isSuperAdmin() || (hasProfile() && profileRole() in ['hr', 'accountant']);
+      return isSuperAdmin() ||
+        (hasProfile() && profileRole() in ['hr', 'accountant']) ||
+        hasPermission('employees.read') ||
+        hasPermission('employees.write') ||
+        hasPermission('attendance.read_all') ||
+        hasPermission('attendance.write') ||
+        hasPermission('payroll.read') ||
+        hasPermission('payroll.run') ||
+        hasPermission('loans.manage') ||
+        hasPermission('roles.manage') ||
+        hasPermission('users.approve');
+    }
+
+    function canReadTeamScoped(teamVal) {
+      return isActiveAppUser() &&
+        hasPermission('attendance.read_team') &&
+        myTeamId() != '' &&
+        teamVal == myTeamId();
+    }
+
+    function canManageTasks() {
+      return isHrOrOwner() || hasPermission('performance.write');
+    }
+
+    function canPublishNotifications() {
+      return isHrOrOwner() || isAccountantOrOwner() || hasPermission('performance.write') || isSuperAdmin();
     }
 
     function hasEmployeeSelfProfile() {
@@ -135,6 +209,52 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidAuthIdentifier(data) {
+      return data.keys().hasAll(['type', 'identifier', 'email', 'uid', 'createdAt']) &&
+        data.keys().hasOnly(['type', 'identifier', 'email', 'uid', 'createdAt']) &&
+        data.type in ['username', 'phone'] &&
+        isBoundedString(data.identifier, 3, 64) &&
+        isBoundedString(data.email, 3, 160) &&
+        isBoundedString(data.uid, 1, 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidRoleDefinition(data) {
+      return data.keys().hasAll(['name', 'description', 'permissions', 'isSystem', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['name', 'description', 'permissions', 'isSystem', 'createdAt', 'updatedAt']) &&
+        isBoundedString(data.name, 2, 80) &&
+        isBoundedString(data.description, 0, 240) &&
+        data.permissions is list &&
+        data.permissions.size() <= 30 &&
+        data.isSystem is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAppUser(data) {
+      return data.keys().hasAll([
+          'uid', 'fullName', 'username', 'phone', 'email', 'roleId', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'fullName', 'username', 'phone', 'email', 'roleId',
+          'departmentId', 'teamId', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.fullName, 2, 120) &&
+        isBoundedString(data.username, 3, 32) &&
+        data.username.matches('^[a-z0-9_]+$') &&
+        isBoundedString(data.phone, 10, 20) &&
+        data.phone.matches('^\\+[1-9][0-9]{9,14}$') &&
+        isBoundedString(data.email, 3, 160) &&
+        isBoundedString(data.roleId, 2, 40) &&
+        data.roleId.matches('^[a-z0-9_]+$') &&
+        isOptionalBoundedString(data, 'departmentId', 80) &&
+        isOptionalBoundedString(data, 'teamId', 80) &&
+        data.status in ['pending_approval', 'active', 'suspended'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidPortalFlags(data) {
       return data.keys().hasAll([
           'employeePayslipAccessEnabled', 'employeeLeaveRequestEnabled', 'updatedAt', 'updatedBy'
@@ -185,7 +305,8 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'inviteKey', 'employeeId', 'code', 'email', 'fullName',
           'role', 'photoUrl', 'currentShiftLabel', 'standardStartTime',
-          'dailyShiftHours', 'status', 'createdAt', 'updatedAt'
+          'dailyShiftHours', 'department', 'departmentId', 'teamId', 'phone',
+          'joinDate', 'status', 'createdAt', 'updatedAt'
         ]) &&
         isBoundedString(data.uid, 1, 128) &&
         isBoundedString(data.inviteKey, 16, 128) &&
@@ -198,6 +319,11 @@ service cloud.firestore {
         isBoundedString(data.currentShiftLabel, 1, 40) &&
         isBoundedString(data.standardStartTime, 5, 5) &&
         isPosNumber(data.dailyShiftHours, 24) &&
+        isOptionalBoundedString(data, 'department', 80) &&
+        isOptionalBoundedString(data, 'departmentId', 80) &&
+        isOptionalBoundedString(data, 'teamId', 80) &&
+        isOptionalBoundedString(data, 'phone', 32) &&
+        isOptionalBoundedString(data, 'joinDate', 10) &&
         data.status in ['active', 'left'] &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -255,7 +381,7 @@ service cloud.firestore {
           'currentShiftLabel', 'createdAt', 'updatedAt', 'createdBy'
         ]) &&
         data.keys().hasOnly([
-          'code', 'fullName', 'role', 'department', 'phone', 'email', 'photoUrl',
+          'code', 'fullName', 'role', 'department', 'departmentId', 'teamId', 'phone', 'email', 'photoUrl',
           'bankName', 'bankAccountTitle', 'bankAccountNumber',
           'baseMonthlySalary', 'dailyShiftHours', 'monthlyShiftHours',
           'standardStartTime', 'status', 'employmentStatus', 'joinDate', 'leftDate',
@@ -266,6 +392,8 @@ service cloud.firestore {
         isBoundedString(data.fullName, 2, 120) &&
         isBoundedString(data.role, 1, 80) &&
         isOptionalBoundedString(data, 'department', 80) &&
+        isOptionalBoundedString(data, 'departmentId', 80) &&
+        isOptionalBoundedString(data, 'teamId', 80) &&
         isOptionalBoundedString(data, 'phone', 32) &&
         isOptionalBoundedString(data, 'email', 160) &&
         isSafeOptionalUrl(data, 'photoUrl', 400) &&
@@ -377,7 +505,7 @@ service cloud.firestore {
           'isHoliday', 'createdAt', 'updatedAt', 'updatedBy'
         ]) &&
         data.keys().hasOnly([
-          'employeeId', 'employeeCode', 'employeeName', 'workDate',
+          'employeeId', 'employeeCode', 'employeeName', 'teamId', 'workDate',
           'checkInIso', 'checkOutIso', 'workedMinutes', 'expectedShiftMinutes',
           'overtimeMinutes', 'approvedOvertimeMinutes', 'overtimeStatus',
           'overtimeApprovedBy', 'overtimeApprovedAt',
@@ -389,6 +517,7 @@ service cloud.firestore {
         isBoundedString(data.employeeId, 1, 128) &&
         isBoundedString(data.employeeCode, 2, 24) &&
         isBoundedString(data.employeeName, 2, 120) &&
+        isOptionalBoundedString(data, 'teamId', 80) &&
         isBoundedString(data.workDate, 10, 10) &&
         isBoundedString(data.checkInIso, 0, 40) &&
         isBoundedString(data.checkOutIso, 0, 40) &&
@@ -911,6 +1040,145 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidMirrorAttendance(data) {
+      return data.keys().hasAll([
+          'uid', 'employeeId', 'workDate', 'checkInIso', 'checkOutIso',
+          'workedMinutes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'employeeId', 'workDate', 'checkInIso', 'checkOutIso',
+          'workedMinutes', 'overtimeMinutes', 'teamId', 'createdAt', 'updatedAt'
+        ]) &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.workDate, 10, 10) &&
+        data.workDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        isBoundedString(data.checkInIso, 0, 40) &&
+        isBoundedString(data.checkOutIso, 0, 40) &&
+        isNonNegNumber(data.workedMinutes, 1440) &&
+        (!('overtimeMinutes' in data) || isNonNegNumber(data.overtimeMinutes, 1440)) &&
+        isOptionalBoundedString(data, 'teamId', 80) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEmployeeStats(data) {
+      return data.keys().hasAll([
+          'uid', 'employeeId', 'totalWorkedMinutes', 'totalDaysWorked',
+          'currentMonthPeriod', 'currentMonthOvertimeMinutes',
+          'currentMonthWorkedMinutes', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'employeeId', 'totalWorkedMinutes', 'totalDaysWorked',
+          'currentMonthPeriod', 'currentMonthOvertimeMinutes',
+          'currentMonthWorkedMinutes', 'lastCheckInIso', 'lastCheckOutIso', 'updatedAt'
+        ]) &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isNonNegNumber(data.totalWorkedMinutes, 5000000) &&
+        isNonNegNumber(data.totalDaysWorked, 20000) &&
+        isBoundedString(data.currentMonthPeriod, 7, 7) &&
+        data.currentMonthPeriod.matches('^[0-9]{4}-[0-9]{2}$') &&
+        isNonNegNumber(data.currentMonthOvertimeMinutes, 44640) &&
+        isNonNegNumber(data.currentMonthWorkedMinutes, 44640) &&
+        isOptionalBoundedString(data, 'lastCheckInIso', 40) &&
+        isOptionalBoundedString(data, 'lastCheckOutIso', 40) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPortalLeave(data) {
+      return data.keys().hasAll([
+          'uid', 'employeeId', 'employeeCode', 'employeeName', 'leaveType',
+          'startDate', 'endDate', 'totalDays', 'reason', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'employeeId', 'employeeCode', 'employeeName', 'teamId',
+          'leaveType', 'startDate', 'endDate', 'totalDays', 'reason', 'status',
+          'reviewerUid', 'reviewerName', 'reviewerRemarks', 'reviewedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.employeeId, 1, 128) &&
+        isBoundedString(data.employeeCode, 2, 24) &&
+        isBoundedString(data.employeeName, 2, 120) &&
+        isOptionalBoundedString(data, 'teamId', 80) &&
+        data.leaveType in ['casual', 'sick', 'annual', 'unpaid', 'emergency', 'other'] &&
+        isBoundedString(data.startDate, 10, 10) &&
+        data.startDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        isBoundedString(data.endDate, 10, 10) &&
+        data.endDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        isPosNumber(data.totalDays, 366) &&
+        isBoundedString(data.reason, 2, 500) &&
+        data.status in ['pending', 'approved', 'rejected', 'cancelled'] &&
+        isOptionalBoundedString(data, 'reviewerUid', 128) &&
+        isOptionalBoundedString(data, 'reviewerName', 120) &&
+        isOptionalBoundedString(data, 'reviewerRemarks', 400) &&
+        isOptionalBoundedString(data, 'reviewedAt', 40) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEmployeeTask(data) {
+      return data.keys().hasAll([
+          'title', 'description', 'assigneeUid', 'assignedByUid', 'assignedByName',
+          'assignedByRole', 'priority', 'dueDate', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'title', 'description', 'assigneeUid', 'assigneeName', 'teamId',
+          'assignedByUid', 'assignedByName', 'assignedByRole', 'priority',
+          'dueDate', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isBoundedString(data.title, 2, 160) &&
+        isBoundedString(data.description, 0, 2000) &&
+        isBoundedString(data.assigneeUid, 1, 128) &&
+        isOptionalBoundedString(data, 'assigneeName', 120) &&
+        isOptionalBoundedString(data, 'teamId', 80) &&
+        isBoundedString(data.assignedByUid, 1, 128) &&
+        isBoundedString(data.assignedByName, 1, 120) &&
+        isBoundedString(data.assignedByRole, 1, 60) &&
+        data.priority in ['low', 'medium', 'high', 'urgent'] &&
+        isBoundedString(data.dueDate, 0, 10) &&
+        data.status in ['todo', 'in_progress', 'completed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceNotification(data) {
+      return data.keys().hasAll([
+          'category', 'title', 'message', 'targetScope', 'senderName', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'category', 'title', 'message', 'targetScope', 'targetTeamId', 'targetUid',
+          'senderName', 'department', 'meetingDate', 'meetingTime',
+          'meetingLinkOrLocation', 'createdAt', 'createdBy'
+        ]) &&
+        data.category in ['admin', 'hr', 'payroll', 'finance', 'meeting'] &&
+        isBoundedString(data.title, 2, 160) &&
+        isBoundedString(data.message, 1, 2000) &&
+        data.targetScope in ['all', 'team', 'user'] &&
+        isOptionalBoundedString(data, 'targetTeamId', 80) &&
+        isOptionalBoundedString(data, 'targetUid', 128) &&
+        isBoundedString(data.senderName, 1, 120) &&
+        isOptionalBoundedString(data, 'department', 80) &&
+        isOptionalBoundedString(data, 'meetingDate', 10) &&
+        isOptionalBoundedString(data, 'meetingTime', 40) &&
+        (!('meetingLinkOrLocation' in data) || (
+          data.meetingLinkOrLocation is string &&
+          data.meetingLinkOrLocation.size() <= 300 &&
+          !data.meetingLinkOrLocation.lower().matches('^(javascript|data|vbscript):.*')
+        )) &&
+        data.createdAt is timestamp &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidNotificationRead(data) {
+      return data.keys().hasAll(['uid', 'notifId', 'readAt']) &&
+        data.keys().hasOnly(['uid', 'notifId', 'readAt']) &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.notifId, 1, 128) &&
+        data.readAt is timestamp;
+    }
+
     // ---------- Connection Probe ----------
     match /test/connection {
       allow get: if isSignedIn();
@@ -922,6 +1190,95 @@ service cloud.firestore {
     }
     match /kiosk_pins/{docId} {
       allow read, write: if false;
+    }
+
+    // ---------- Auth Identifiers (Username / Phone -> Email lookup for Spark-plan login) ----------
+    // SECURITY TRADE-OFF: Unauthenticated `get` is enabled solely for single-document
+    // username/phone -> email resolution prior to signInWithEmailAndPassword.
+    // `list` is strictly blocked for non-admins to prevent user enumeration.
+    match /auth_identifiers/{identifierId} {
+      allow get: if isValidIdentifierKey(identifierId);
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn() &&
+        isValidIdentifierKey(identifierId) &&
+        !exists(/databases/$(database)/documents/auth_identifiers/$(identifierId)) &&
+        isValidAuthIdentifier(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidIdentifierKey(identifierId) && isSuperAdmin();
+    }
+
+    // ---------- Dynamic RBAC Roles ----------
+    match /roles/{roleId} {
+      allow get: if isValidId(roleId) && isSignedIn();
+      allow list: if isSignedIn() && (
+        isSuperAdmin() || isStaff() || hasPermission('roles.manage') || hasPermission('users.approve')
+      );
+      allow create: if isValidId(roleId) &&
+        (isSuperAdmin() || hasPermission('roles.manage')) &&
+        isValidRoleDefinition(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(roleId) &&
+        (isSuperAdmin() || hasPermission('roles.manage')) &&
+        isValidRoleDefinition(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'permissions', 'updatedAt']);
+      allow delete: if isValidId(roleId) &&
+        (isSuperAdmin() || hasPermission('roles.manage')) &&
+        existing().isSystem != true;
+    }
+
+    // ---------- Managed / Self-Registered App Users ----------
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (
+        request.auth.uid == uid ||
+        isSuperAdmin() ||
+        hasPermission('users.approve') ||
+        hasPermission('roles.manage')
+      );
+      allow list: if isSuperAdmin() || hasPermission('users.approve') || hasPermission('roles.manage');
+      allow create: if isValidId(uid) &&
+        isSignedIn() &&
+        isValidAppUser(incoming()) &&
+        incoming().uid == uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            request.auth.uid == uid &&
+            incoming().email == request.auth.token.email &&
+            incoming().roleId == 'employee' &&
+            incoming().status == 'pending_approval'
+          ) ||
+          isSuperAdmin() ||
+          hasPermission('roles.manage')
+        );
+      allow update: if isValidId(uid) &&
+        isSignedIn() &&
+        isValidAppUser(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().username == existing().username &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            request.auth.uid == uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'updatedAt'])
+          ) ||
+          (
+            (isSuperAdmin() || hasPermission('users.approve') || hasPermission('roles.manage')) &&
+            (incoming().roleId != 'super_admin' || isSuperAdmin()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'roleId', 'status', 'departmentId', 'teamId', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(uid) && isSuperAdmin() && uid != request.auth.uid;
     }
 
     // ---------- Admins ----------
@@ -1015,7 +1372,8 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'code', 'fullName', 'role', 'photoUrl', 'currentShiftLabel',
-          'standardStartTime', 'dailyShiftHours', 'status', 'updatedAt'
+          'standardStartTime', 'dailyShiftHours', 'department', 'departmentId',
+          'teamId', 'phone', 'joinDate', 'status', 'updatedAt'
         ]);
       allow delete: if isValidId(uid) && isSuperAdmin();
     }
@@ -1041,10 +1399,16 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // ---------- Employees (Staff reads; HR/Owner writes; Owner deletes) ----------
+    // ---------- Employees (Staff reads; Team Lead scoped reads; HR/Owner writes; Owner deletes) ----------
     match /employees/{employeeId} {
-      allow get: if isValidId(employeeId) && isStaff();
-      allow list: if isStaff();
+      allow get: if isValidId(employeeId) && (
+        isStaff() || canReadTeamScoped(existing().teamId)
+      );
+      allow list: if isStaff() || (
+        hasPermission('attendance.read_team') &&
+        myTeamId() != '' &&
+        resource.data.teamId == myTeamId()
+      );
       allow create: if isValidId(employeeId) && isHrOrOwner() && isValidEmployee(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
@@ -1054,7 +1418,7 @@ service cloud.firestore {
         incoming().createdBy == existing().createdBy &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'code', 'fullName', 'role', 'department', 'phone', 'email', 'photoUrl',
+          'code', 'fullName', 'role', 'department', 'departmentId', 'teamId', 'phone', 'email', 'photoUrl',
           'bankName', 'bankAccountTitle', 'bankAccountNumber',
           'baseMonthlySalary', 'dailyShiftHours', 'monthlyShiftHours',
           'standardStartTime', 'status', 'employmentStatus', 'joinDate', 'leftDate',
@@ -1118,12 +1482,18 @@ service cloud.firestore {
       allow delete: if isValidId(assignmentId) && isHrOrOwner();
     }
 
-    // ---------- Attendance Logs (Locked Period Safeguard + Row-Level /me Isolation) ----------
+    // ---------- Attendance Logs (Locked Period Safeguard + Team Lead Scope + Row-Level /me Isolation) ----------
     match /attendance_logs/{logId} {
       allow get: if isValidId(logId) && (
-        isStaff() || (hasEmployeeSelfProfile() && existing().employeeId == myEmployeeId())
+        isStaff() ||
+        canReadTeamScoped(existing().teamId) ||
+        (hasEmployeeSelfProfile() && existing().employeeId == myEmployeeId())
       );
       allow list: if isStaff() || (
+        hasPermission('attendance.read_team') &&
+        myTeamId() != '' &&
+        resource.data.teamId == myTeamId()
+      ) || (
         hasEmployeeSelfProfile() && resource.data.employeeId == myEmployeeId()
       );
       allow create: if isValidId(logId) && isValidAttendanceLog(incoming()) &&
@@ -1421,14 +1791,16 @@ service cloud.firestore {
     match /payroll_locks/{period} {
       allow get: if isValidId(period) && (isStaff() || hasEmployeeSelfProfile());
       allow list: if isStaff();
-      allow create: if isValidId(period) && period.matches('^[0-9]{4}-[0-9]{2}$') && isSuperAdmin() && isValidPayrollLock(incoming()) &&
+      allow create: if isValidId(period) && period.matches('^[0-9]{4}-[0-9]{2}$') &&
+        (isSuperAdmin() || hasPermission('payroll.lock')) &&
+        isValidPayrollLock(incoming()) &&
         incoming().period == period &&
         incoming().lockedBy == request.auth.uid;
       allow update: if false;
       allow delete: if false;
     }
 
-    // ---------- Payroll Runs (Accountant/Owner drafts; Only Owner locks) ----------
+    // ---------- Payroll Runs (Accountant/Owner drafts; Only Owner or payroll.lock locks) ----------
     match /payroll_runs/{runId} {
       allow get: if isValidId(runId) && isStaff();
       allow list: if isStaff();
@@ -1443,7 +1815,7 @@ service cloud.firestore {
         incoming().createdBy == existing().createdBy &&
         incoming().updatedAt == request.time &&
         (existing().status != 'paid_locked' || incoming().diff(existing()).affectedKeys().hasOnly(['publishedToEmployees', 'updatedAt'])) &&
-        (incoming().status != 'paid_locked' || isSuperAdmin()) &&
+        (incoming().status != 'paid_locked' || isSuperAdmin() || hasPermission('payroll.lock')) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'status', 'overtimeFormula', 'overtimeMultiplier', 'totalEmployees',
           'totalGross', 'totalOvertimePay', 'totalAllowances', 'totalDeductions',
@@ -1601,6 +1973,219 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['snoozedUntil', 'updatedAt']);
       allow delete: if isValidId(dismissalId) && isStaff() && existing().uid == request.auth.uid;
+    }
+
+    // ---------- Optional Attendance Mirror (UID-scoped, blocks locked-period edits) ----------
+    match /attendance/{docId} {
+      allow get: if isValidId(docId) && (
+        isStaff() ||
+        canReadTeamScoped(existing().teamId) ||
+        (isSignedIn() && existing().uid == request.auth.uid)
+      );
+      allow list: if isStaff() || (
+        hasPermission('attendance.read_team') &&
+        myTeamId() != '' &&
+        resource.data.teamId == myTeamId()
+      ) || (
+        isSignedIn() && resource.data.uid == request.auth.uid
+      );
+      allow create: if isValidId(docId) && isSignedIn() && isValidMirrorAttendance(incoming()) &&
+        !isPeriodLocked(incoming().workDate[0:7]) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(docId) && isSignedIn() && isValidMirrorAttendance(incoming()) &&
+        !isPeriodLocked(existing().workDate[0:7]) &&
+        !isPeriodLocked(incoming().workDate[0:7]) &&
+        incoming().uid == existing().uid &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isHrOrOwner() || (
+            existing().uid == request.auth.uid &&
+            existing().checkOutIso == '' &&
+            incoming().checkInIso == existing().checkInIso &&
+            incoming().workDate == existing().workDate &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'checkOutIso', 'workedMinutes', 'overtimeMinutes', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(docId) && isHrOrOwner() && !isPeriodLocked(existing().workDate[0:7]);
+    }
+
+    // ---------- Employee Stats (Spark Low-Read Pre-Aggregation) ----------
+    match /employee_stats/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (
+        request.auth.uid == uid || isStaff()
+      );
+      allow list: if isStaff();
+      allow create: if isValidId(uid) && isSignedIn() && isValidEmployeeStats(incoming()) &&
+        incoming().uid == uid &&
+        incoming().updatedAt == request.time &&
+        (
+          isHrOrOwner() ||
+          (request.auth.uid == uid && hasEmployeeSelfProfile() && incoming().employeeId == myEmployeeId())
+        );
+      allow update: if isValidId(uid) && isSignedIn() && isValidEmployeeStats(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().updatedAt == request.time &&
+        (
+          isHrOrOwner() ||
+          (
+            request.auth.uid == uid &&
+            hasEmployeeSelfProfile() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'totalWorkedMinutes', 'totalDaysWorked', 'currentMonthPeriod',
+              'currentMonthOvertimeMinutes', 'currentMonthWorkedMinutes',
+              'lastCheckInIso', 'lastCheckOutIso', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(uid) && isSuperAdmin();
+    }
+
+    // ---------- Portal Leave Applications (/me) ----------
+    match /leaves/{leaveId} {
+      allow get: if isValidId(leaveId) && isSignedIn() && (
+        existing().uid == request.auth.uid ||
+        isStaff() ||
+        canReadTeamScoped(existing().teamId)
+      );
+      allow list: if isStaff() || (
+        hasPermission('attendance.read_team') &&
+        myTeamId() != '' &&
+        resource.data.teamId == myTeamId()
+      ) || (
+        isSignedIn() && resource.data.uid == request.auth.uid
+      );
+      allow create: if isValidId(leaveId) && isSignedIn() && isValidPortalLeave(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isHrOrOwner() || (
+            hasEmployeeSelfProfile() &&
+            incoming().uid == request.auth.uid &&
+            incoming().employeeId == myEmployeeId() &&
+            incoming().status == 'pending' &&
+            (!('reviewerUid' in incoming()) || incoming().reviewerUid == '') &&
+            (!('reviewerRemarks' in incoming()) || incoming().reviewerRemarks == '')
+          )
+        );
+      allow update: if isValidId(leaveId) && isSignedIn() && isValidPortalLeave(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            (isHrOrOwner() || canReadTeamScoped(existing().teamId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'reviewerUid', 'reviewerName', 'reviewerRemarks', 'reviewedAt', 'updatedAt'
+            ])
+          ) || (
+            existing().uid == request.auth.uid &&
+            existing().status == 'pending' &&
+            incoming().status == 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(leaveId) && isSuperAdmin();
+    }
+
+    // ---------- Employee Tasks / To-Do (Assignee updates status only) ----------
+    match /tasks/{taskId} {
+      allow get: if isValidId(taskId) && isSignedIn() && (
+        existing().assigneeUid == request.auth.uid ||
+        canManageTasks() ||
+        isStaff() ||
+        canReadTeamScoped(existing().teamId)
+      );
+      allow list: if canManageTasks() || isStaff() || (
+        hasPermission('attendance.read_team') &&
+        myTeamId() != '' &&
+        resource.data.teamId == myTeamId()
+      ) || (
+        isSignedIn() && resource.data.assigneeUid == request.auth.uid
+      );
+      allow create: if isValidId(taskId) && isSignedIn() && canManageTasks() &&
+        isValidEmployeeTask(incoming()) &&
+        incoming().assignedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(taskId) && isSignedIn() && isValidEmployeeTask(incoming()) &&
+        incoming().assignedByUid == existing().assignedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            canManageTasks() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'description', 'assigneeUid', 'assigneeName', 'teamId',
+              'priority', 'dueDate', 'status', 'updatedAt'
+            ])
+          ) || (
+            existing().assigneeUid == request.auth.uid &&
+            incoming().status in ['todo', 'in_progress', 'completed'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(taskId) && canManageTasks();
+    }
+
+    // ---------- Workspace Notifications & Meeting Schedules ----------
+    match /notifications/{notifId} {
+      allow get: if isValidId(notifId) && isSignedIn() && (
+        canPublishNotifications() ||
+        existing().targetScope == 'all' ||
+        existing().targetUid == request.auth.uid ||
+        (
+          existing().targetScope == 'team' &&
+          myTeamId() != '' &&
+          existing().targetTeamId == myTeamId()
+        )
+      );
+      allow list: if isSignedIn() && (
+        canPublishNotifications() ||
+        resource.data.targetScope == 'all' ||
+        resource.data.targetUid == request.auth.uid ||
+        (
+          resource.data.targetScope == 'team' &&
+          myTeamId() != '' &&
+          resource.data.targetTeamId == myTeamId()
+        )
+      );
+      allow create: if isValidId(notifId) && isSignedIn() && canPublishNotifications() &&
+        isValidWorkspaceNotification(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(notifId) && isSignedIn() && canPublishNotifications() &&
+        isValidWorkspaceNotification(incoming()) &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'category', 'title', 'message', 'targetScope', 'targetTeamId', 'targetUid',
+          'department', 'meetingDate', 'meetingTime', 'meetingLinkOrLocation'
+        ]);
+      allow delete: if isValidId(notifId) && canPublishNotifications();
+    }
+
+    // ---------- Per-User Notification Read Receipts ----------
+    match /notification_reads/{readId} {
+      allow get: if isValidId(readId) && isSignedIn() && existing().uid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create: if isValidId(readId) && isSignedIn() && isValidNotificationRead(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().readAt == request.time;
+      allow update: if isValidId(readId) && isSignedIn() && isValidNotificationRead(incoming()) &&
+        existing().uid == request.auth.uid &&
+        incoming().uid == existing().uid &&
+        incoming().notifId == existing().notifId &&
+        incoming().readAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['readAt']);
+      allow delete: if isValidId(readId) && isSignedIn() && existing().uid == request.auth.uid;
     }
   }
 }
